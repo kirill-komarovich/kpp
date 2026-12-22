@@ -1,0 +1,267 @@
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use mlua::{
+    Error, FromLua, Function, Lua, Result, Table, UserData, UserDataFields, UserDataMethods, Value,
+    Variadic,
+};
+
+use crate::shell::{self, Call, Lang, QueryMatch, ShellQuery, is_dynamic};
+use crate::verdict::Decision;
+
+use super::args::{Args, Spec};
+use super::pattern::Pattern;
+use super::{Action, QueryRule, Rule, State, process};
+
+pub struct LuaCall {
+    pub call: Call,
+    pub args: Args,
+    pub words: Vec<String>,
+    pub state: Rc<State>,
+}
+
+pub struct LuaMatch(pub QueryMatch);
+
+struct LuaNode(shell::Capture);
+
+pub fn install(lua: &Lua, state: &Rc<State>) -> Result<()> {
+    let globals = lua.globals();
+    globals.get::<Table>("os")?.set("exit", Value::Nil)?;
+    let package: Table = globals.get("package")?;
+    let modules = state.config.join("lua");
+    let modules = modules.display();
+    package.set("path", format!("{modules}/?.lua;{modules}/?/init.lua"))?;
+    package.set("cpath", "")?;
+
+    let kpp = lua.create_table()?;
+    for (name, decision) in [("ask", Decision::Ask), ("deny", Decision::Deny)] {
+        let state = state.clone();
+        kpp.set(
+            name,
+            lua.create_function(move |lua, rule: Value| {
+                let (text, hint) = match rule {
+                    Value::Table(table) => {
+                        only_keys(&table, &["hint"])?;
+                        (table.get::<String>(1)?, table.get("hint")?)
+                    }
+                    text => (String::from_lua(text, lua)?, None),
+                };
+                add_rule(lua, &state, &text, Action::Fixed(decision, hint))
+            })?,
+        )?;
+    }
+    let on = state.clone();
+    kpp.set(
+        "on",
+        lua.create_function(move |lua, (text, run): (String, Function)| {
+            add_rule(lua, &on, &text, Action::Run(run))
+        })?,
+    )?;
+    let query = state.clone();
+    kpp.set(
+        "query",
+        lua.create_function(move |lua, (source, run): (Value, Function)| {
+            let compiled = compile(lua, source)?;
+            let rule = QueryRule {
+                run,
+                origin: caller(lua, &query),
+            };
+            query.query_rules.borrow_mut().push(Rc::new(rule));
+            Rc::get_mut(&mut query.queries.borrow_mut())
+                .ok_or_else(|| Error::runtime("kpp.query only works while the config loads"))?
+                .push(compiled);
+            Ok(())
+        })?,
+    )?;
+    let program = state.clone();
+    kpp.set(
+        "program",
+        lua.create_function(move |_, (text, spec): (String, Table)| {
+            only_keys(&spec, &["valued", "abbreviated"])?;
+            let spec = Spec {
+                valued: spec.get::<Option<_>>("valued")?.unwrap_or_default(),
+                abbreviated: spec.get::<Option<_>>("abbreviated")?.unwrap_or_default(),
+            };
+            program.programs.borrow_mut().add(&pattern(&text)?, spec);
+            Ok(())
+        })?,
+    )?;
+    kpp.set(
+        "unknown",
+        lua.create_function(|_, word: String| Ok(is_dynamic(&word)))?,
+    )?;
+    let run = state.clone();
+    kpp.set(
+        "run",
+        lua.create_function(move |_, (argv, options): (Vec<String>, Option<Table>)| {
+            let cwd: Option<String> = match options {
+                Some(options) => {
+                    only_keys(&options, &["cwd"])?;
+                    options.get("cwd")?
+                }
+                None => None,
+            };
+            run_process(&run, &argv, cwd.map(PathBuf::from))
+        })?,
+    )?;
+    package.get::<Table>("loaded")?.set("kpp", kpp)
+}
+
+fn only_keys(table: &Table, known: &[&str]) -> Result<()> {
+    for pair in table.pairs::<Value, Value>() {
+        if let Value::String(key) = pair?.0 {
+            let key = key.to_string_lossy();
+            if !known.contains(&key.as_str()) {
+                return Err(Error::runtime(format!("unknown key \"{key}\"")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pattern(text: &str) -> Result<Pattern> {
+    Pattern::parse(text).map_err(Error::runtime)
+}
+
+fn caller(lua: &Lua, state: &State) -> String {
+    lua.inspect_stack(1, |frame| {
+        let source = frame.source().source.unwrap_or_default().into_owned();
+        let line = frame.current_line().unwrap_or_default();
+        state.origin(&format!("{}:{line}", source.trim_start_matches('@')))
+    })
+    .unwrap_or_else(|| "the config".into())
+}
+
+fn add_rule(lua: &Lua, state: &State, text: &str, action: Action) -> Result<()> {
+    let rule = Rule {
+        pattern: pattern(text)?,
+        action,
+        origin: caller(lua, state),
+    };
+    state.rules.borrow_mut().push(Rc::new(rule));
+    Ok(())
+}
+
+fn compile(lua: &Lua, source: Value) -> Result<ShellQuery> {
+    let mut compiled = ShellQuery::default();
+    if let Value::Table(table) = source {
+        for pair in table.pairs::<String, String>() {
+            let (name, source) = pair?;
+            let lang = Lang::named(&name)
+                .ok_or_else(|| Error::runtime(format!("no shell named \"{name}\"")))?;
+            compiled.add(lang, &source).map_err(Error::runtime)?;
+        }
+    } else {
+        let source = String::from_lua(source, lua)?;
+        for lang in [Lang::Bash, Lang::Zsh, Lang::Fish] {
+            compiled.add(lang, &source).map_err(|e| {
+                Error::runtime(format!(
+                    "{e}; give each shell its own: {{ bash = …, zsh = … }}"
+                ))
+            })?;
+        }
+    }
+    Ok(compiled)
+}
+
+fn run_process(
+    state: &State,
+    argv: &[String],
+    cwd: Option<PathBuf>,
+) -> Result<(Option<String>, Option<i32>)> {
+    if argv.iter().any(|word| is_dynamic(word)) {
+        return Err(Error::runtime("can't run a command with unknown parts"));
+    }
+    let output = process::run(argv, cwd.as_deref(), state.deadline).map_err(Error::runtime)?;
+    let stdout = (output.code == Some(0)).then_some(output.stdout);
+    Ok((stdout, output.code))
+}
+
+impl UserData for LuaCall {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("program", |_, this| Ok(this.call.program().to_string()));
+        fields.add_field_method_get("args", |_, this| Ok(this.call.argv[1..].to_vec()));
+        fields.add_field_method_get("words", |_, this| Ok(this.words.clone()));
+        fields.add_field_method_get("env", |_, this| Ok(this.call.env.clone()));
+        fields.add_field_method_get("cwd", |_, this| {
+            let cwd = this.call.cwd.as_ref();
+            Ok(cwd.map(|dir| dir.to_string_lossy().into_owned()))
+        });
+        fields.add_field_method_get("globals", |lua, this| {
+            let options = this.args.globals().map(|option| {
+                let table = lua.create_table()?;
+                table.set("name", option.name.clone())?;
+                table.set("value", option.value.clone())?;
+                Ok(table)
+            });
+            options.collect::<Result<Vec<_>>>()
+        });
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("has", |_, this, flags: Variadic<String>| {
+            Ok(flags.iter().any(|flag| this.args.has(flag)))
+        });
+        methods.add_method("value", |_, this, flags: Variadic<String>| {
+            let found = flags.iter().find_map(|flag| this.args.find(flag));
+            Ok(found.and_then(|option| option.value.clone()))
+        });
+        methods.add_method("positionals", |_, this, ()| {
+            Ok(this.args.positionals().to_vec())
+        });
+        methods.add_method("run", |_, this, argv: Vec<String>| {
+            let Some(cwd) = this.call.cwd.clone() else {
+                return Err(Error::runtime("its folder is known only at run time"));
+            };
+            run_process(&this.state, &argv, Some(cwd))
+        });
+        methods.add_method(
+            "expand",
+            |lua, this, (source, options): (String, Option<Table>)| {
+                let options = match options {
+                    Some(options) => options,
+                    None => lua.create_table()?,
+                };
+                only_keys(&options, &["args", "cwd", "env", "shell"])?;
+                let shell = options.get::<Option<String>>("shell")?;
+                let shell = shell.as_deref().unwrap_or("bash");
+                let lang = Lang::named(shell)
+                    .ok_or_else(|| Error::runtime(format!("no shell named \"{shell}\"")))?;
+                let cwd = options.get::<Option<String>>("cwd")?.map(PathBuf::from);
+                let cwd = cwd.or_else(|| this.call.cwd.clone());
+                let mut env = this.call.env.clone();
+                env.extend(
+                    options
+                        .get::<Option<std::collections::HashMap<String, String>>>("env")?
+                        .unwrap_or_default(),
+                );
+                let queries = this.state.queries.borrow().clone();
+                let mut script = shell::parse_with(&source, lang, cwd, env, &queries);
+                let more = options
+                    .get::<Option<Vec<String>>>("args")?
+                    .unwrap_or_default();
+                if let Some(last) = script.calls.last_mut() {
+                    last.argv.extend(more);
+                }
+                this.state.expand(lua, script)
+            },
+        );
+    }
+}
+
+impl UserData for LuaMatch {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method("__index", |_, this, name: String| {
+            let found = this.0.captures.iter().find(|c| c.name == name);
+            Ok(found.cloned().map(LuaNode))
+        });
+    }
+}
+
+impl UserData for LuaNode {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("text", |_, this, ()| Ok(this.0.text.clone()));
+        methods.add_method("value", |_, this, ()| Ok(this.0.value.clone()));
+        methods.add_method("kind", |_, this, ()| Ok(this.0.kind.clone()));
+    }
+}

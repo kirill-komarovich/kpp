@@ -1,11 +1,14 @@
+mod query;
 mod word;
 mod wrappers;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tree_sitter::{Language, Node, Parser};
 
+use query::Snapshot;
+pub use query::{Capture, QueryMatch, ShellQuery};
 pub use word::{DYNAMIC, is_dynamic};
 
 const MAX_DEPTH: usize = 8;
@@ -18,6 +21,39 @@ pub enum Lang {
 }
 
 impl Lang {
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "sh" | "bash" => Some(Lang::Bash),
+            "zsh" => Some(Lang::Zsh),
+            "fish" => Some(Lang::Fish),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Lang::Bash => "bash",
+            Lang::Zsh => "zsh",
+            Lang::Fish => "fish",
+        }
+    }
+
+    pub fn of_tool() -> Self {
+        ["CLAUDE_CODE_SHELL", "SHELL"]
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .filter_map(|path| Self::named(Path::new(&path).file_name()?.to_str()?))
+            .find(|lang| *lang != Lang::Fish)
+            .unwrap_or_else(|| {
+                let zsh = ["/bin/zsh", "/usr/bin/zsh"];
+                if zsh.iter().any(|path| Path::new(path).exists()) {
+                    Lang::Zsh
+                } else {
+                    Lang::Bash
+                }
+            })
+    }
+
     fn grammar(self) -> Language {
         match self {
             Lang::Bash => tree_sitter_bash::LANGUAGE.into(),
@@ -35,20 +71,55 @@ pub struct Call {
     pub env: HashMap<String, String>,
 }
 
+impl Call {
+    pub fn program(&self) -> &str {
+        let program = &self.argv[0];
+        program.rsplit('/').next().unwrap_or(program)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Script {
     pub calls: Vec<Call>,
+    pub matches: Vec<QueryMatch>,
     pub unparsed: Vec<String>,
 }
 
-pub fn parse(source: &str, lang: Lang, cwd: Option<PathBuf>) -> Script {
+pub fn parse(source: &str, lang: Lang, cwd: Option<PathBuf>, queries: &[ShellQuery]) -> Script {
+    parse_with(source, lang, cwd, HashMap::new(), queries)
+}
+
+pub fn parse_with(
+    source: &str,
+    lang: Lang,
+    cwd: Option<PathBuf>,
+    vars: HashMap<String, String>,
+    queries: &[ShellQuery],
+) -> Script {
     let mut script = Script::default();
     let mut scope = Scope {
         cwd,
+        vars,
         ..Scope::default()
     };
-    run(source, lang, &mut scope, &mut script, 0);
+    let nesting = Nesting { queries, depth: 0 };
+    run(source, lang, &mut scope, &mut script, nesting);
     script
+}
+
+#[derive(Clone, Copy)]
+struct Nesting<'a> {
+    queries: &'a [ShellQuery],
+    depth: usize,
+}
+
+impl Nesting<'_> {
+    fn deeper(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -102,8 +173,8 @@ impl Scope {
     }
 }
 
-fn run(source: &str, lang: Lang, scope: &mut Scope, script: &mut Script, depth: usize) {
-    if depth > MAX_DEPTH {
+fn run(source: &str, lang: Lang, scope: &mut Scope, script: &mut Script, nesting: Nesting) {
+    if nesting.depth > MAX_DEPTH {
         script.unparsed.push(source.to_string());
         return;
     }
@@ -121,16 +192,20 @@ fn run(source: &str, lang: Lang, scope: &mut Scope, script: &mut Script, depth: 
         source: &source,
         lang,
         script,
-        depth,
+        nesting,
+        snapshots: vec![],
     };
+    let start = scope.clone();
     walker.walk(tree.root_node(), scope);
+    walker.matches(tree.root_node(), nesting.queries, &start);
 }
 
 struct Walker<'a> {
     source: &'a str,
     lang: Lang,
     script: &'a mut Script,
-    depth: usize,
+    nesting: Nesting<'a>,
+    snapshots: Vec<Snapshot>,
 }
 
 struct Child<'t> {
@@ -161,6 +236,12 @@ fn is_substitution(node: Node<'_>) -> bool {
 
 impl Walker<'_> {
     fn walk(&mut self, node: Node<'_>, scope: &mut Scope) {
+        if !self.nesting.queries.is_empty() && node.is_named() {
+            self.snapshots.push(Snapshot {
+                range: node.byte_range(),
+                scope: scope.clone(),
+            });
+        }
         match node.kind() {
             "command" => self.command(node, &[], None, scope),
             "redirected_statement" => self.redirected(node, scope),

@@ -1,10 +1,11 @@
 use super::*;
 
 fn calls(source: &str, lang: Lang) -> Vec<String> {
-    let script = parse(source, lang, Some("/repo".into()));
+    let script = parse(source, lang, Some("/repo".into()), &[]);
     script
         .calls
         .iter()
+        .filter(|c| !matches!(c.program(), "cd" | "pushd" | "popd" | "set"))
         .map(|c| {
             let cwd = c
                 .cwd
@@ -100,6 +101,14 @@ fn variables_are_followed() {
     check(POSIX, "for g in a b; do $g c; done", &["/repo: ?|c"]);
 }
 
+#[track_caller]
+fn check_last(source: &str, expected: &str) {
+    for lang in POSIX {
+        let calls = calls(source, *lang);
+        assert_eq!(calls.last().unwrap(), expected, "{lang:?}: {source}");
+    }
+}
+
 #[test]
 fn wrappers_come_off() {
     for wrapped in [
@@ -115,18 +124,19 @@ fn wrappers_come_off() {
         "fish -c 'git b'",
         "eval 'git b'",
     ] {
-        check(POSIX, wrapped, &["/repo: git|b"]);
+        check_last(wrapped, "/repo: git|b");
     }
-    check(
-        POSIX,
-        "ls | xargs -n 1 git b",
-        &["/repo: ls", "/repo: git|b|?"],
-    );
-    check(POSIX, r"find . -exec git b {} \;", &["/repo: git|b|?"]);
-    check(POSIX, "env -C /a git b", &["/a: git|b"]);
-    check(POSIX, "bash <<EOF\ngit b\nEOF", &["/repo: git|b"]);
-    check(POSIX, "bash <<< 'git b'", &["/repo: git|b"]);
-    check(POSIX, "command -v git", &[]);
+    check_last("ls | xargs -n 1 git b", "/repo: git|b|?");
+    check_last(r"find . -exec git b {} \;", "/repo: git|b|?");
+    check_last("env -C /a git b", "/a: git|b");
+    check_last("bash <<EOF\ngit b\nEOF", "/repo: git|b");
+    check_last("bash <<< 'git b'", "/repo: git|b");
+    check(POSIX, "command -v git", &["/repo: command|-v|git"]);
+}
+
+#[test]
+fn wrappers_are_commands_too() {
+    check(POSIX, "sudo git b", &["/repo: sudo|git|b", "/repo: git|b"]);
 }
 
 #[test]
@@ -140,6 +150,14 @@ fn words_after_a_redirect_stay_arguments() {
 
 #[test]
 fn syntax_errors_are_reported() {
-    assert!(!parse("git commit \"x", Lang::Zsh, None).unparsed.is_empty());
-    assert!(parse("git commit", Lang::Fish, None).unparsed.is_empty());
+    assert!(
+        !parse("git commit \"x", Lang::Zsh, None, &[])
+            .unparsed
+            .is_empty()
+    );
+    assert!(
+        parse("git commit", Lang::Fish, None, &[])
+            .unparsed
+            .is_empty()
+    );
 }

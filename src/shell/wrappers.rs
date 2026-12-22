@@ -51,7 +51,12 @@ impl Walker<'_> {
         if self.lang == Lang::Zsh && first.starts_with('=') {
             first.remove(0);
         }
-        let name = Path::new(first.as_str())
+        self.script.calls.push(Call {
+            argv: argv.clone(),
+            cwd: scope.cwd.clone(),
+            env: env.clone(),
+        });
+        let name = Path::new(argv[0].as_str())
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let args = &argv[1..];
@@ -66,7 +71,13 @@ impl Walker<'_> {
             }
             "eval" => {
                 let source = args.join(" ");
-                return run(&source, self.lang, scope, self.script, self.depth + 1);
+                return run(
+                    &source,
+                    self.lang,
+                    scope,
+                    self.script,
+                    self.nesting.deeper(),
+                );
             }
             "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
                 if let Some(source) = shell_script(args, stdin) {
@@ -77,7 +88,13 @@ impl Walker<'_> {
                     };
                     let mut inner = scope.clone();
                     inner.vars = env;
-                    run(&source, lang, &mut inner, self.script, self.depth + 1);
+                    run(
+                        &source,
+                        lang,
+                        &mut inner,
+                        self.script,
+                        self.nesting.deeper(),
+                    );
                 }
                 return;
             }
@@ -107,7 +124,7 @@ impl Walker<'_> {
                         Lang::Bash,
                         &mut scope.clone(),
                         self.script,
-                        self.depth + 1,
+                        self.nesting.deeper(),
                     );
                 }
                 let valued = ["-u", "-C", "-P", "--unset", "--chdir"];
@@ -141,14 +158,7 @@ impl Walker<'_> {
                 .iter()
                 .position(|a| a == "--")
                 .map_or(&[], |at| &args[at + 1..]),
-            _ => {
-                self.script.calls.push(Call {
-                    argv,
-                    cwd: scope.cwd.clone(),
-                    env,
-                });
-                return;
-            }
+            _ => return,
         };
         let inner = inner.to_vec();
         self.invoke(inner, env, stdin, scope);

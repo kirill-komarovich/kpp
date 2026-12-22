@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-glob = "0.3.4"
+mlua = { version = "0.12.3", features = ["lua54", "vendored"] }
+rustix = { version = "1.1.7", features = ["stdio"] }
 serde_json = "1.0.157"
+streaming-iterator = "0.1.9"
 tree-sitter = "0.27.3"
 tree-sitter-bash = "0.25.1"
 tree-sitter-fish = "3.6.0"

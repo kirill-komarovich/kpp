@@ -1,0 +1,138 @@
+use std::collections::HashMap;
+
+use super::pattern::Pattern;
+
+#[derive(Debug, Clone, Default)]
+pub struct Spec {
+    pub valued: Vec<String>,
+    pub abbreviated: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Programs(HashMap<String, Spec>);
+
+impl Programs {
+    pub fn add(&mut self, pattern: &Pattern, spec: Spec) {
+        let mut paths = pattern.programs.clone();
+        for choices in &pattern.words {
+            paths = paths
+                .iter()
+                .flat_map(|path| choices.iter().map(move |c| format!("{path} {c}")))
+                .collect();
+        }
+        for path in paths {
+            self.0.insert(path, spec.clone());
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Opt {
+    pub name: String,
+    pub value: Option<String>,
+    depth: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Args {
+    options: Vec<Opt>,
+    positionals: Vec<String>,
+    abbreviated: bool,
+    skipped: usize,
+}
+
+impl Args {
+    /// An option before the subcommand means something else after it (`git -C dir`, `git switch
+    /// -C name`), so each subcommand has its own spec.
+    pub fn read(program: &str, args: &[String], specs: &Programs) -> Self {
+        let root = specs.0.get(program).cloned().unwrap_or_default();
+        let mut found = Self {
+            options: vec![],
+            positionals: vec![],
+            abbreviated: root.abbreviated,
+            skipped: 0,
+        };
+        let mut valued = root.valued;
+        let mut path = program.to_string();
+        let mut words = args.iter();
+        while let Some(word) = words.next() {
+            let depth = found.positionals.len();
+            let mut add = |name: &str, value: Option<String>| {
+                found.options.push(Opt {
+                    name: name.to_string(),
+                    value,
+                    depth,
+                });
+            };
+            let takes_value = |name: &str| valued.iter().any(|v| v == name);
+            if word == "--" {
+                add(word, None);
+                found.positionals.extend(words.cloned());
+                break;
+            }
+            if !word.starts_with('-') || word == "-" {
+                found.positionals.push(word.clone());
+                path = format!("{path} {word}");
+                match specs.0.get(&path) {
+                    Some(spec) => valued = spec.valued.clone(),
+                    None if depth == 0 => valued = vec![],
+                    None => {}
+                }
+                continue;
+            }
+            if takes_value(word) {
+                add(word, words.next().cloned());
+                continue;
+            }
+            match word.split_once('=') {
+                Some((name, value)) => add(name, Some(value.to_string())),
+                None => add(word, None),
+            }
+            if word.starts_with("--") || word.chars().count() == 2 {
+                continue;
+            }
+            for (at, letter) in word.char_indices().skip(1) {
+                let name = format!("-{letter}");
+                let rest = &word[at + letter.len_utf8()..];
+                if takes_value(&name) {
+                    let value = if rest.is_empty() {
+                        words.next().cloned()
+                    } else {
+                        Some(rest.to_string())
+                    };
+                    add(&name, value);
+                    break;
+                }
+                add(&name, None);
+            }
+        }
+        found
+    }
+
+    pub fn after(mut self, words: usize) -> Self {
+        self.skipped = words;
+        self
+    }
+
+    pub fn positionals(&self) -> &[String] {
+        &self.positionals[self.skipped..]
+    }
+
+    pub fn globals(&self) -> impl Iterator<Item = &Opt> {
+        self.options.iter().filter(|o| o.depth == 0)
+    }
+
+    pub fn find(&self, flag: &str) -> Option<&Opt> {
+        self.options.iter().find(|o| {
+            let abbreviates = self.abbreviated
+                && o.name.starts_with("--")
+                && o.name.len() >= 4
+                && flag.starts_with(&o.name);
+            o.depth >= self.skipped && (o.name == flag || abbreviates)
+        })
+    }
+
+    pub fn has(&self, flag: &str) -> bool {
+        self.find(flag).is_some()
+    }
+}
