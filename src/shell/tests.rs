@@ -193,3 +193,49 @@ fn redirects_belong_to_the_last_command_of_a_list() {
         "/repo: git|b"
     );
 }
+
+#[test]
+fn heredocs_end_where_the_shell_ends_them() {
+    for (source, expected) in [
+        ("cat <<'E'\nErr('\n  E x\nE\ngit b", &["cat", "git|b"][..]),
+        (
+            "cat <<E\nEnd ' $(git a)\nE\ngit b",
+            &["cat", "git|a", "git|b"],
+        ),
+        ("cat <<'E'\nx \\\nE\ngit b", &["cat", "git|b"]),
+        ("cat <<-'E'\n\tEé '\n\tE\ngit b", &["cat", "git|b"]),
+        (
+            "cat <<'E' 2>&1 | wc -l\nit's\nE\ngit b",
+            &["cat", "wc|-l", "git|b"],
+        ),
+        (
+            "cat <<'E' >/dev/null 2>&1 | wc\nx\nE\ngit b",
+            &["cat", "wc", "git|b"],
+        ),
+        (
+            "cat <<'E' > x\nx\nE\ncat <<'F' > y\nFor '\nF\ngit b",
+            &["cat", "cat", "git|b"],
+        ),
+        ("cat <<'E'\nit's\ngit a", &["cat"]),
+        (
+            "git c \"$(cat <<'E'\nEx '\nE\n)\"; git b",
+            &["cat", "git|c|?", "git|b"],
+        ),
+        (
+            "bash <<'E' 2>&1 | wc\nEcho=1\ngit b\nE",
+            &["git|b", "bash", "wc"],
+        ),
+    ] {
+        for lang in POSIX {
+            assert!(
+                parse(source, *lang, None, &[]).unparsed.is_empty(),
+                "{lang:?}: {source}"
+            );
+            let mut found = calls(source, *lang);
+            let mut expected: Vec<_> = expected.iter().map(|c| format!("/repo: {c}")).collect();
+            found.sort();
+            expected.sort();
+            assert_eq!(found, expected, "{lang:?}: {source}");
+        }
+    }
+}

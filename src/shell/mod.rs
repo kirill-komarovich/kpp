@@ -1,4 +1,5 @@
 mod edit;
+mod heredoc;
 mod query;
 mod word;
 mod wrappers;
@@ -224,14 +225,16 @@ fn run(source: &str, lang: Lang, scope: &mut Scope, script: &mut Script, nesting
         return;
     }
     // tree-sitter-fish reports an error for a last line without its newline.
-    let source: Arc<str> = format!("{source}\n").into();
+    let source = format!("{source}\n");
     let mut parser = Parser::new();
     parser
         .set_language(&lang.grammar())
         .expect("grammar matches the tree-sitter version");
-    let tree = parser.parse(&*source, None).expect("parser has a language");
+    let (source, tree) = heredoc::parse(&source, |source| {
+        parser.parse(source, None).expect("parser has a language")
+    });
     let mut walker = Walker {
-        source,
+        source: source.into(),
         lang,
         script,
         nesting,
