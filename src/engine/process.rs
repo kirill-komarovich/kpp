@@ -31,17 +31,17 @@ pub fn run(argv: &[String], cwd: Option<&Path>, deadline: Instant) -> Result<Out
         sender.send(read)
     });
     let left = deadline.saturating_duration_since(Instant::now());
-    let read = receiver.recv_timeout(left);
-    while read.is_ok() && Instant::now() < deadline {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            let bytes = read.expect("checked").map_err(|e| e.to_string())?;
-            let stdout = String::from_utf8_lossy(&bytes).trim_end().to_string();
-            return Ok(Output {
-                stdout,
-                code: status.code(),
-            });
+    if let Ok(read) = receiver.recv_timeout(left) {
+        let bytes = read.map_err(|e| e.to_string())?;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(Output {
+                    stdout: String::from_utf8_lossy(&bytes).trim_end().to_string(),
+                    code: status.code(),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
     child
         .kill()
