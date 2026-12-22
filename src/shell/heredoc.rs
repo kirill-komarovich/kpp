@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
 
-use super::children;
+use super::{children, timed};
 
 const MAX_HEREDOCS: usize = 64;
 
@@ -12,6 +12,9 @@ const MAX_HEREDOCS: usize = 64;
 pub(super) fn parse(source: &str, mut tree_of: impl FnMut(&[u8]) -> Tree) -> (String, Tree) {
     let mut source = source.to_string();
     let mut copy = source.clone().into_bytes();
+    for keyword in timed::keywords(&source) {
+        hide(&mut copy, keyword, b' ');
+    }
     let mut tree = tree_of(&copy);
     let mut seen = 0;
     let mut line = 0..0;

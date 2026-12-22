@@ -1,6 +1,7 @@
 mod edit;
 mod heredoc;
 mod query;
+mod timed;
 mod word;
 mod wrappers;
 

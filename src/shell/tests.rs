@@ -239,3 +239,39 @@ fn heredocs_end_where_the_shell_ends_them() {
         }
     }
 }
+
+#[test]
+fn time_takes_any_command() {
+    for source in [
+        "time (git b)",
+        "time -p (git b)",
+        "time(git b)",
+        "time { git b; }",
+        "time ! git b",
+        "! time (git b)",
+        "time for i in 1; do git b; done",
+        "time if true; then git b; fi",
+        "true && time (git b) | cat",
+        "if time (git b); then true; fi",
+        "x=$(time (git b))",
+        "cat <<'E'\ntime (x\nE\ntime (git b)",
+    ] {
+        for lang in POSIX {
+            assert!(
+                parse(source, *lang, None, &[]).unparsed.is_empty(),
+                "{lang:?}: {source}"
+            );
+            let found = calls(source, *lang);
+            assert!(
+                found.contains(&"/repo: git|b".to_string()),
+                "{lang:?}: {source}: {found:?}"
+            );
+        }
+    }
+    check(
+        POSIX,
+        "git b 'x; time (y)' \\\n time { ",
+        &["/repo: git|b|x; time (y)|time|{"],
+    );
+    check(POSIX, "time() { git b; }", &["?: git|b"]);
+}
