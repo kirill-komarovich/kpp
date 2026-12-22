@@ -134,6 +134,12 @@ impl Args {
         &self.positionals[self.skipped..]
     }
 
+    /// The nth word after the pattern's, from 1, and its index among all arguments.
+    pub fn positional(&self, n: usize) -> Option<(&str, usize)> {
+        let at = self.skipped + n.checked_sub(1)?;
+        Some((self.positionals.get(at)?, *self.places.get(at)?))
+    }
+
     pub fn globals(&self) -> impl Iterator<Item = &Opt> {
         self.options.iter().filter(|o| o.depth == 0)
     }

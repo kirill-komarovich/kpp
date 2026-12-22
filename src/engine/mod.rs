@@ -14,7 +14,7 @@ use mlua::{Function, HookTriggers, Lua, MultiValue, Table, Value, VmState};
 use crate::shell::{self, Call, Edit, Lang, QueryMatch, ShellQuery};
 use crate::spot::Spot;
 use crate::verdict::{Decision, Verdict};
-use api::{LuaCall, LuaMatch};
+use api::{LuaCall, LuaMatch, Uneditable};
 use args::Programs;
 use pattern::{Match, Pattern, readable};
 use project::Projects;
@@ -269,6 +269,9 @@ impl State {
             Ok(None) => {}
             Ok(Some((decision, detail))) => {
                 self.found(hit, decision, detail.as_deref(), None);
+            }
+            Err(error) if error.downcast_ref::<Uneditable>().is_some() => {
+                self.found(hit, Decision::Ask, Some(&Uneditable.to_string()), None);
             }
             Err(error) => self.problem(&what, &error, Some(hit.spot)),
         }

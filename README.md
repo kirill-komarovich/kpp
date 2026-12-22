@@ -57,18 +57,19 @@ Return `"ask"` or `"deny"` and an optional detail, or nothing to pass.
 | `call:has("-f", "--force")` | Whether any of these flags follow the words |
 | `call:value("-m", "--message")` | The value of the first one given |
 | `call:positionals()` | Arguments after the words that aren't options |
+| `call:positional(1)` | The first of them, `nil` when there is none |
 | `call:run { "git", … }` | Runs in the call's folder; returns stdout (`nil` if it failed) and the exit code |
 | `call:insert("--flag", "value")` | Adds arguments right after the words |
 | `call:replace("program", …)` | Puts these in place of the program and the words, keeping its other arguments |
 | `call:expand(source, { args, cwd, env, shell })` | Runs all rules on another script, for aliases |
 
-`insert` and `replace` quote for the shell and leave the rest of the command as written; the other rules see the command as it was. Inside a nested script such as `sh -c "…"` there is nothing to edit, so they fail, which asks.
+`insert` and `replace` quote for the shell and leave the rest of the command as written; the other rules see the command as it was. Inside a nested script such as `sh -c "…"` there is nothing to edit, so they ask for the command to be run directly.
 
 `kpp.run(argv, { cwd = … })` runs a program anywhere. `kpp.project(dir)` returns the project and settings of a folder. `kpp.unknown(word)` tells whether part of a word is known only at run time.
 
 ### What an ask shows
 
-An ask quotes the line and points at the command, the words and flags the pattern matched, and the flags your rule found with `call:has` or `call:value`. For a query it points at the first capture:
+An ask quotes the line and points at the command, the words and flags the pattern matched, and what your rule found with `call:has`, `call:value` or `call:positional`. For a query it points at the first capture:
 
 ```
 kpp: git push --force: needs approval by init.lua:4

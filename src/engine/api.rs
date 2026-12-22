@@ -19,7 +19,7 @@ pub struct LuaCall {
     pub args: Args,
     pub words: Vec<String>,
     pub certain: bool,
-    /// Indexes, among all arguments, of the flags the rule found.
+    /// Indexes, among all arguments, of the flags and words the rule looked up.
     pub found: Rc<RefCell<Vec<usize>>>,
     pub state: Rc<State>,
 }
@@ -30,6 +30,18 @@ pub struct LuaMatch {
 }
 
 struct LuaNode(shell::Capture);
+
+/// A rule edits a command that has no text of its own to edit.
+#[derive(Debug)]
+pub struct Uneditable;
+
+impl std::error::Error for Uneditable {}
+
+impl std::fmt::Display for Uneditable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a rule changes this command, so run it directly, spelled out")
+    }
+}
 
 pub fn install(lua: &Lua, state: &Rc<State>) -> Result<()> {
     let globals = lua.globals();
@@ -158,7 +170,7 @@ impl LuaCall {
             .map(|at| self.call.argv[at].place.clone().map(Edit::delete))
             .collect::<Option<Vec<_>>>()
             .filter(|_| self.certain && self.call.editable)
-            .ok_or_else(|| Error::runtime("can't edit it there; run the command directly"))?;
+            .ok_or_else(|| Error::external(Uneditable))?;
         let quoted: Vec<String> = words
             .iter()
             .map(|word| self.call.lang.quote(word))
@@ -280,6 +292,12 @@ impl UserData for LuaCall {
         });
         methods.add_method("positionals", |_, this, ()| {
             Ok(this.args.positionals().to_vec())
+        });
+        methods.add_method("positional", |_, this, n: usize| {
+            Ok(this.args.positional(n).map(|(word, at)| {
+                this.found.borrow_mut().push(at);
+                word.to_string()
+            }))
         });
         methods.add_method("insert", |_, this, words: Variadic<String>| {
             this.edit(&words, |places, words| {

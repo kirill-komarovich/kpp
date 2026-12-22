@@ -145,7 +145,8 @@ kpp.query("(file_redirect destination: (_) @to)", function(m)
   if m.to:value():match("%.env$") then return "ask" end
 end)
 kpp.on("boom", function() error("no") end)
-kpp.deny "dd""#,
+kpp.deny "dd"
+kpp.on("web", function(call) if call:positional(1) == "tabs" then return "ask" end end)"#,
     );
     let points = |command: &str, excerpt: &str| {
         let (decision, reason) = config.bash(command);
@@ -178,6 +179,10 @@ kpp.deny "dd""#,
         "  git push $… -f\n  ^^^^^^^^    ^^",
     );
     points("ls; boom", "  ls; boom\n      ^^^^");
+    points(
+        "ls; web -q tabs x",
+        "  ls; web -q tabs x\n      ^^^    ^^^^",
+    );
     points(
         &format!(
             "echo {}; git push {} -f {}",
@@ -448,6 +453,11 @@ kpp.deny "dd""#,
             "{command}"
         );
     }
-    config.asks_about("sh -c 'web repl'", "run the command directly");
+    config.gives(
+        "sh -c 'web repl'",
+        "ask",
+        "kpp: web repl: a rule changes this command, so run it directly, spelled out (needs approval by init.lua:4)\n  web repl\n  ^^^^^^^^",
+    );
+    config.asks_about("$w repl", "run it directly, spelled out");
     config.asks_about("clash", "two rules edit the same words");
 }
