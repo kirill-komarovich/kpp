@@ -7,8 +7,9 @@ use super::{children, timed};
 const MAX_HEREDOCS: usize = 64;
 
 /// The bash and zsh grammars end a heredoc at any line that starts with its closing word, need
-/// that word, and take no pipe after `<<E 2>&1`. So they parse a copy without what trips them, where
-/// every byte keeps its place. Returns the source, with any missing closing word, and its tree.
+/// that word, and take no pipe after `<<E 2>&1`; the zsh one takes no `$x` after a body's first
+/// indent. So they parse a copy without what trips them, where every byte keeps its place. Returns
+/// the source, with any missing closing word, and its tree.
 pub(super) fn parse(source: &str, mut tree_of: impl FnMut(&[u8]) -> Tree) -> (String, Tree) {
     let mut source = source.to_string();
     let mut copy = source.clone().into_bytes();
@@ -39,6 +40,8 @@ pub(super) fn parse(source: &str, mut tree_of: impl FnMut(&[u8]) -> Tree) -> (St
                 if raw {
                     hide(&mut copy, body, filler);
                 } else {
+                    let text = source[body.clone()].trim_start();
+                    hide(&mut copy, body.start..body.end - text.len(), filler);
                     for text in lines(&source, body) {
                         let line = &source[text.clone()];
                         let start = text.start + line.len() - line.trim_start().len();

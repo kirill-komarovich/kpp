@@ -30,7 +30,7 @@ fn first_word(text: &str) -> &str {
     text.split([' ', '\t', '\n']).next().unwrap_or_default()
 }
 
-fn starts_command(before: &str) -> bool {
+pub(super) fn starts_command(before: &str) -> bool {
     let trimmed = before.trim_end_matches([' ', '\t']);
     if trimmed.is_empty() || trimmed.ends_with([';', '&', '|', '(', '`']) {
         return true;

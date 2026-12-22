@@ -4,6 +4,7 @@ mod query;
 mod timed;
 mod word;
 mod wrappers;
+mod zsh;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -232,7 +233,11 @@ fn run(source: &str, lang: Lang, scope: &mut Scope, script: &mut Script, nesting
         .set_language(&lang.grammar())
         .expect("grammar matches the tree-sitter version");
     let (source, tree) = heredoc::parse(&source, |source| {
-        parser.parse(source, None).expect("parser has a language")
+        let tree = match lang {
+            Lang::Zsh => parser.parse(zsh::respell(source), None),
+            _ => parser.parse(source, None),
+        };
+        tree.expect("parser has a language")
     });
     let mut walker = Walker {
         source: source.into(),

@@ -217,6 +217,16 @@ fn heredocs_end_where_the_shell_ends_them() {
             &["cat", "cat", "git|b"],
         ),
         ("cat <<'E'\nit's\ngit a", &["cat"]),
+        ("cat <<E\n $x\n it's (\nE\ngit b", &["cat", "git|b"]),
+        ("cat <<E\n\n\t${x}\nE\ngit b", &["cat", "git|b"]),
+        (
+            "cat <<E\n  $(git a)\n x\nE\ngit b",
+            &["cat", "git|a", "git|b"],
+        ),
+        (
+            "bash <<E\n  $x git b\n git c\nE",
+            &["bash", "?|git|b", "git|c"],
+        ),
         (
             "git c \"$(cat <<'E'\nEx '\nE\n)\"; git b",
             &["cat", "git|c|?", "git|b"],
@@ -274,4 +284,30 @@ fn time_takes_any_command() {
         &["/repo: git|b|x; time (y)|time|{"],
     );
     check(POSIX, "time() { git b; }", &["?: git|b"]);
+}
+
+#[test]
+fn process_ids_and_continued_lines_are_read() {
+    for (source, expected) in [
+        ("D=/tmp/x.$$; git b", "/repo: git|b"),
+        ("git b x-$$.y \"a-$$\"; c", "/repo: git|b|x-?.y|a-?"),
+        ("(git b $$)", "/repo: git|b|?"),
+        ("x=y; git b \"\\$$x\"", "/repo: git|b|$y"),
+        ("a && \\\n$x b; git b", "/repo: git|b"),
+        ("a | \\\n  $(git b)", "/repo: git|b"),
+        ("if a; then \\\n$x git b; fi", "/repo: ?|git|b"),
+        ("g=git; a; \\\n$g b && \\\n$g c", "/repo: git|b"),
+        ("git b \\\n  $x \\\n  c", "/repo: git|b|?|c"),
+        ("cat <<'E'\na && \\\n$x\nE\ngit b", "/repo: git|b"),
+    ] {
+        for lang in POSIX {
+            let unparsed = parse(source, *lang, None, &[]).unparsed;
+            assert!(unparsed.is_empty(), "{lang:?}: {source}");
+            let found = calls(source, *lang);
+            assert!(
+                found.contains(&expected.to_string()),
+                "{lang:?}: {source}: {found:?}"
+            );
+        }
+    }
 }
