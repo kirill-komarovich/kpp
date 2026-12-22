@@ -66,6 +66,18 @@ Return `"ask"` or `"deny"` and an optional detail, or nothing to pass.
 
 `kpp.run(argv, { cwd = … })` runs a program anywhere. `kpp.project(dir)` returns the project and settings of a folder. `kpp.unknown(word)` tells whether part of a word is known only at run time.
 
+### What an ask shows
+
+An ask quotes the line and points at the command, the words and flags the pattern matched, and the flags your rule found with `call:has` or `call:value`. For a query it points at the first capture:
+
+```
+kpp: git push --force: needs approval by init.lua:4
+  cd app && git push origin main --force
+            ^^^^^^^^             ^^^^^^^
+```
+
+For `sh -c "…"` and `call:expand` it quotes the inner script. When the whole command is the match, there is nothing to point at.
+
 ### Projects
 
 Settings per project, under any names your rules use:

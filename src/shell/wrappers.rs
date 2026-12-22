@@ -58,6 +58,8 @@ impl Walker<'_, '_> {
         }
         self.script.calls.push(Call {
             argv: argv.clone(),
+            source: self.source.clone(),
+            editable: self.nesting.editable,
             lang: self.lang,
             cwd: scope.cwd.clone(),
             env: env.clone(),

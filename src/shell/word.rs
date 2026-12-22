@@ -15,7 +15,7 @@ pub fn is_dynamic(word: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct Word {
     pub text: String,
-    /// Where the word stands in the command the agent sent; `None` inside a nested script.
+    /// Where the word stands in its script; `None` for one that isn't written there.
     pub place: Option<Range<usize>>,
 }
 
@@ -58,7 +58,7 @@ impl Walker<'_, '_> {
     pub(super) fn argument(&self, node: Node<'_>, scope: &Scope) -> Word {
         Word {
             text: self.word(node, scope),
-            place: self.nesting.editable.then(|| node.byte_range()),
+            place: Some(node.byte_range()),
         }
     }
 

@@ -32,6 +32,8 @@ impl Programs {
 pub struct Opt {
     pub name: String,
     pub value: Option<String>,
+    /// Its index among all arguments.
+    pub at: usize,
     depth: usize,
 }
 
@@ -65,6 +67,7 @@ impl Args {
                 found.options.push(Opt {
                     name: name.to_string(),
                     value,
+                    at,
                     depth,
                 });
             };
@@ -99,9 +102,9 @@ impl Args {
             if word.starts_with("--") || word.chars().count() == 2 {
                 continue;
             }
-            for (at, letter) in word.char_indices().skip(1) {
+            for (start, letter) in word.char_indices().skip(1) {
                 let name = format!("-{letter}");
-                let rest = &word[at + letter.len_utf8()..];
+                let rest = &word[start + letter.len_utf8()..];
                 if takes_value(&name) {
                     let value = if rest.is_empty() {
                         words.next().map(|(_, value)| value.to_string())
@@ -143,9 +146,5 @@ impl Args {
                 && flag.starts_with(&o.name);
             o.depth >= self.skipped && (o.name == flag || abbreviates)
         })
-    }
-
-    pub fn has(&self, flag: &str) -> bool {
-        self.find(flag).is_some()
     }
 }

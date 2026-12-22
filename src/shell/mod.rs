@@ -4,10 +4,13 @@ mod word;
 mod wrappers;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Parser};
 
+use crate::spot::Spot;
 pub use edit::Edit;
 use query::Snapshot;
 pub use query::{Capture, QueryMatch, ShellQuery};
@@ -68,6 +71,9 @@ impl Lang {
 #[derive(Debug, Clone)]
 pub struct Call {
     pub argv: Vec<Word>,
+    pub source: Arc<str>,
+    /// False inside a nested script.
+    pub editable: bool,
     pub lang: Lang,
     /// `None` when the folder is known only at run time.
     pub cwd: Option<PathBuf>,
@@ -79,13 +85,24 @@ impl Call {
         let program = self.argv[0].as_str();
         program.rsplit('/').next().unwrap_or(program)
     }
+
+    pub fn spot(&self, words: impl IntoIterator<Item = usize>) -> Spot {
+        let places = words
+            .into_iter()
+            .filter_map(|at| self.argv[at].place.clone());
+        Spot {
+            source: self.source.clone(),
+            marks: places.collect(),
+            nested: !self.editable,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Script {
     pub calls: Vec<Call>,
     pub matches: Vec<QueryMatch>,
-    pub unparsed: Vec<String>,
+    pub unparsed: Vec<Spot>,
 }
 
 pub fn parse(source: &str, lang: Lang, cwd: Option<PathBuf>, queries: &[ShellQuery]) -> Script {
@@ -199,34 +216,39 @@ impl Scope {
 
 fn run(source: &str, lang: Lang, scope: &mut Scope, script: &mut Script, nesting: Nesting) {
     if nesting.depth > MAX_DEPTH {
-        script.unparsed.push(source.to_string());
+        script.unparsed.push(Spot {
+            source: source.into(),
+            marks: vec![],
+            nested: true,
+        });
         return;
     }
     // tree-sitter-fish reports an error for a last line without its newline.
-    let source = format!("{source}\n");
+    let source: Arc<str> = format!("{source}\n").into();
     let mut parser = Parser::new();
     parser
         .set_language(&lang.grammar())
         .expect("grammar matches the tree-sitter version");
-    let tree = parser.parse(&source, None).expect("parser has a language");
-    if tree.root_node().has_error() {
-        script.unparsed.push(source.clone());
-    }
+    let tree = parser.parse(&*source, None).expect("parser has a language");
     let mut walker = Walker {
-        source: &source,
+        source,
         lang,
         script,
         nesting,
         snapshots: vec![],
         tails: vec![],
     };
+    if tree.root_node().has_error() {
+        let spot = walker.spot(error(tree.root_node()));
+        walker.script.unparsed.push(spot);
+    }
     let start = scope.clone();
     walker.walk(tree.root_node(), scope);
     walker.matches(tree.root_node(), nesting.queries, &start);
 }
 
 struct Walker<'a, 't> {
-    source: &'a str,
+    source: Arc<str>,
     lang: Lang,
     script: &'a mut Script,
     nesting: Nesting<'a>,
@@ -271,6 +293,13 @@ fn last_command(node: Node<'_>) -> Option<Node<'_>> {
         }
         _ => None,
     }
+}
+
+fn error(node: Node<'_>) -> Option<Range<usize>> {
+    if node.is_error() || node.is_missing() {
+        return Some(node.byte_range());
+    }
+    children(node).iter().find_map(|child| error(child.node))
 }
 
 fn is_substitution(node: Node<'_>) -> bool {
@@ -503,6 +532,14 @@ impl<'t> Walker<'_, 't> {
             "heredoc_body" => Some(self.expanded(redirect, scope)),
             "herestring_redirect" => self.herestring(redirect, scope),
             _ => None,
+        }
+    }
+
+    fn spot(&self, mark: Option<Range<usize>>) -> Spot {
+        Spot {
+            source: self.source.clone(),
+            marks: mark.into_iter().collect(),
+            nested: !self.nesting.editable,
         }
     }
 

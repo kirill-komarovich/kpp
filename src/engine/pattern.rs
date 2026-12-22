@@ -12,6 +12,8 @@ pub struct Pattern {
 pub struct Match {
     pub args: Args,
     pub words: Vec<String>,
+    /// Indexes, among all arguments, of the flags the pattern matched.
+    pub flags: Vec<usize>,
     pub label: String,
     /// False when the program or a word is known only at run time.
     pub certain: bool,
@@ -72,15 +74,20 @@ impl Pattern {
         let flags = self
             .flags
             .iter()
-            .map(|choices| choices.iter().find(|flag| args.has(flag)))
+            .map(|choices| {
+                choices
+                    .iter()
+                    .find_map(|flag| Some((flag, args.find(flag)?.at)))
+            })
             .collect::<Option<Vec<_>>>()?;
         let label = std::iter::once(if guessed { &self.programs[0] } else { program })
             .chain(words.iter().map(String::as_str))
-            .chain(flags.into_iter().map(String::as_str))
+            .chain(flags.iter().map(|(flag, _)| flag.as_str()))
             .collect::<Vec<_>>()
             .join(" ");
         Some(Match {
             label: readable(&label),
+            flags: flags.into_iter().map(|(_, at)| at).collect(),
             args,
             words,
             certain,

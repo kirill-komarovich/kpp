@@ -1,6 +1,7 @@
 mod claude;
 mod engine;
 mod shell;
+mod spot;
 mod verdict;
 
 use std::fs::File;

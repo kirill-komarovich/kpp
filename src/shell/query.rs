@@ -5,6 +5,7 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, Query, QueryCursor};
 
 use super::{Lang, Scope, Walker};
+use crate::spot::Spot;
 
 #[derive(Default)]
 pub struct ShellQuery(Vec<(Lang, Query)>);
@@ -27,6 +28,7 @@ pub struct QueryMatch {
     pub query: usize,
     pub cwd: Option<PathBuf>,
     pub captures: Vec<Capture>,
+    pub spot: Spot,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +58,7 @@ impl Walker<'_, '_> {
                     .map_or(start, |c| self.scope_at(c.node, start))
                     .cwd
                     .clone();
+                let spot = self.spot(first.map(|c| c.node.byte_range()));
                 let captures = found.captures().iter().map(|capture| {
                     let node = capture.node;
                     Capture {
@@ -70,6 +73,7 @@ impl Walker<'_, '_> {
                     query: index,
                     cwd,
                     captures,
+                    spot,
                 });
             }
         }

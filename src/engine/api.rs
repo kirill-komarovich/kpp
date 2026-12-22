@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -9,7 +10,7 @@ use mlua::{
 use crate::shell::{self, Call, Edit, Lang, QueryMatch, ShellQuery, Word, is_dynamic};
 use crate::verdict::Decision;
 
-use super::args::{Args, Spec};
+use super::args::{Args, Opt, Spec};
 use super::pattern::Pattern;
 use super::{Action, QueryRule, Rule, State, process};
 
@@ -18,6 +19,8 @@ pub struct LuaCall {
     pub args: Args,
     pub words: Vec<String>,
     pub certain: bool,
+    /// Indexes, among all arguments, of the flags the rule found.
+    pub found: Rc<RefCell<Vec<usize>>>,
     pub state: Rc<State>,
 }
 
@@ -139,6 +142,12 @@ fn texts(words: &[Word]) -> Vec<String> {
 }
 
 impl LuaCall {
+    fn find(&self, flags: &[String]) -> Option<&Opt> {
+        let found = flags.iter().find_map(|flag| self.args.find(flag))?;
+        self.found.borrow_mut().push(found.at);
+        Some(found)
+    }
+
     fn edit(&self, words: &[String], edit: impl Fn(&[Edit], String) -> Vec<Edit>) -> Result<()> {
         if words.iter().any(|word| is_dynamic(word)) {
             return Err(Error::runtime("can't add a word known only at run time"));
@@ -148,7 +157,7 @@ impl LuaCall {
             .chain(matched)
             .map(|at| self.call.argv[at].place.clone().map(Edit::delete))
             .collect::<Option<Vec<_>>>()
-            .filter(|_| self.certain)
+            .filter(|_| self.certain && self.call.editable)
             .ok_or_else(|| Error::runtime("can't edit it there; run the command directly"))?;
         let quoted: Vec<String> = words
             .iter()
@@ -264,11 +273,10 @@ impl UserData for LuaCall {
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("has", |_, this, flags: Variadic<String>| {
-            Ok(flags.iter().any(|flag| this.args.has(flag)))
+            Ok(this.find(&flags).is_some())
         });
         methods.add_method("value", |_, this, flags: Variadic<String>| {
-            let found = flags.iter().find_map(|flag| this.args.find(flag));
-            Ok(found.and_then(|option| option.value.clone()))
+            Ok(this.find(&flags).and_then(|option| option.value.clone()))
         });
         methods.add_method("positionals", |_, this, ()| {
             Ok(this.args.positionals().to_vec())

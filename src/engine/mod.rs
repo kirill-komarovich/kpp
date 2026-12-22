@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use mlua::{Function, HookTriggers, Lua, MultiValue, Table, Value, VmState};
 
 use crate::shell::{self, Call, Edit, Lang, QueryMatch, ShellQuery};
+use crate::spot::Spot;
 use crate::verdict::{Decision, Verdict};
 use api::{LuaCall, LuaMatch};
 use args::Programs;
@@ -30,6 +31,15 @@ struct Rule {
     pattern: Pattern,
     action: Action,
     origin: String,
+}
+
+/// What a rule matched.
+struct Hit<'a> {
+    label: &'a str,
+    spot: Spot,
+    /// False when it depends on a part known only at run time.
+    certain: bool,
+    origin: &'a str,
 }
 
 struct QueryRule {
@@ -94,7 +104,9 @@ impl Engine {
             Err(e) => Err(mlua::Error::external(e)),
         };
         if let Err(problem) = loaded {
-            engine.state.problem("the config didn't load", &problem);
+            engine
+                .state
+                .problem("the config didn't load", &problem, None);
         }
         engine
     }
@@ -137,7 +149,7 @@ impl Engine {
 }
 
 impl State {
-    fn problem(&self, what: &str, error: &mlua::Error) {
+    fn problem(&self, what: &str, error: &mlua::Error, spot: Option<Spot>) {
         let text = match error {
             mlua::Error::CallbackError { cause, traceback } => {
                 let line = traceback
@@ -156,7 +168,7 @@ impl State {
         let text = text.replace(&format!("{}/", self.config.display()), "");
         self.verdict
             .borrow_mut()
-            .add(Decision::Ask, format!("{what}: {text}"));
+            .add(Decision::Ask, format!("{what}: {text}"), spot);
     }
 
     fn origin(&self, position: &str) -> String {
@@ -184,17 +196,18 @@ impl State {
         for rule in rules {
             let found = rule.pattern.find(call, &self.programs.borrow());
             let Some(found) = found else { continue };
+            let matched = found.args.matched().iter().chain(&found.flags);
+            let mut marks = vec![0];
+            marks.extend(matched.map(|at| at + 1));
             match &rule.action {
                 Action::Fixed(decision, hint) => {
-                    let certain = found.certain;
-                    self.found(
-                        &found.label,
-                        certain,
-                        *decision,
-                        None,
-                        &rule.origin,
-                        hint.as_deref(),
-                    );
+                    let hit = Hit {
+                        label: &found.label,
+                        spot: call.spot(marks),
+                        certain: found.certain,
+                        origin: &rule.origin,
+                    };
+                    self.found(hit, *decision, None, hint.as_deref());
                 }
                 Action::Run(run) => {
                     let Match {
@@ -202,18 +215,28 @@ impl State {
                         words,
                         label,
                         certain,
+                        ..
                     } = found;
+                    let seen = Rc::default();
                     let lua_call = LuaCall {
                         call: call.clone(),
                         args,
                         words,
                         certain,
+                        found: Rc::clone(&seen),
                         state: self.clone(),
                     };
                     let answer = lua
                         .create_userdata(lua_call)
                         .and_then(|call| run.call::<MultiValue>(call));
-                    self.answered(&label, certain, answer, &rule.origin);
+                    marks.extend(seen.borrow().iter().map(|at| at + 1));
+                    let hit = Hit {
+                        label: &label,
+                        spot: call.spot(marks),
+                        certain,
+                        origin: &rule.origin,
+                    };
+                    self.answered(hit, answer);
                 }
             }
         }
@@ -223,6 +246,7 @@ impl State {
         let rule = self.query_rules.borrow()[found.query].clone();
         let label = found.captures.first().map_or("a query", |c| &c.text);
         let label = readable(label).trim().chars().take(80).collect::<String>();
+        let spot = found.spot.clone();
         let lua_match = LuaMatch {
             found,
             state: self.clone(),
@@ -230,29 +254,33 @@ impl State {
         let answer = lua
             .create_userdata(lua_match)
             .and_then(|found| rule.run.call::<MultiValue>(found));
-        self.answered(&label, true, answer, &rule.origin);
+        let hit = Hit {
+            label: &label,
+            spot,
+            certain: true,
+            origin: &rule.origin,
+        };
+        self.answered(hit, answer);
     }
 
-    fn answered(&self, label: &str, certain: bool, answer: mlua::Result<MultiValue>, origin: &str) {
-        let what = format!("the rule at {origin} failed on {label}");
+    fn answered(&self, hit: Hit, answer: mlua::Result<MultiValue>) {
+        let what = format!("the rule at {} failed on {}", hit.origin, hit.label);
         match answer.and_then(read_answer) {
             Ok(None) => {}
             Ok(Some((decision, detail))) => {
-                self.found(label, certain, decision, detail.as_deref(), origin, None);
+                self.found(hit, decision, detail.as_deref(), None);
             }
-            Err(error) => self.problem(&what, &error),
+            Err(error) => self.problem(&what, &error, Some(hit.spot)),
         }
     }
 
-    fn found(
-        &self,
-        label: &str,
-        certain: bool,
-        decision: Decision,
-        detail: Option<&str>,
-        origin: &str,
-        hint: Option<&str>,
-    ) {
+    fn found(&self, hit: Hit, decision: Decision, detail: Option<&str>, hint: Option<&str>) {
+        let Hit {
+            label,
+            spot,
+            certain,
+            origin,
+        } = hit;
         let decision = if certain { decision } else { Decision::Ask };
         let by = match decision {
             Decision::Ask => format!("needs approval by {origin}"),
@@ -266,7 +294,7 @@ impl State {
         if let Some(hint) = hint {
             reason.push_str(&format!(". {hint}"));
         }
-        self.verdict.borrow_mut().add(decision, reason);
+        self.verdict.borrow_mut().add(decision, reason, Some(spot));
     }
 
     fn project(&self, lua: &Lua, dir: Option<&Path>) -> mlua::Result<(Option<String>, Table)> {
@@ -280,16 +308,20 @@ impl State {
         Ok((root.map(|p| p.to_string_lossy().into_owned()), settings))
     }
 
-    fn check_unparsed(&self, sources: &[String]) {
+    fn check_unparsed(&self, spots: &[Spot]) {
         let rules = self.rules.borrow();
-        let mentioned = rules
-            .iter()
-            .find(|rule| sources.iter().any(|s| rule.pattern.mentioned_in(s)));
-        if let Some(rule) = mentioned {
+        let mentioned = rules.iter().find_map(|rule| {
+            let spot = spots
+                .iter()
+                .find(|s| rule.pattern.mentioned_in(&s.source))?;
+            Some((rule, spot))
+        });
+        if let Some((rule, spot)) = mentioned {
             let program = rule.pattern.programs.join("|");
             self.verdict.borrow_mut().add(
                 Decision::Ask,
                 format!("a syntax error in a command that mentions {program}"),
+                Some(spot.clone()),
             );
         }
     }

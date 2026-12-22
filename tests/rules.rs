@@ -78,14 +78,20 @@ kpp.ask "sudo""#,
     config.gives(
         "cd x && sh -c 'git push origin --force'",
         "ask",
-        "kpp: git push --force: needs approval by init.lua:3",
+        "kpp: git push --force: needs approval by init.lua:3
+  git push origin --force
+  ^^^^^^^^        ^^^^^^^",
     );
     config.gives(
         "npm publish",
         "deny",
         "kpp: npm publish: denied by init.lua:4. CI publishes; push a tag instead",
     );
-    config.gives("sudo ls", "ask", "kpp: sudo: needs approval by init.lua:5");
+    config.gives(
+        "sudo ls",
+        "ask",
+        "kpp: sudo: needs approval by init.lua:5\n  sudo ls\n  ^^^^",
+    );
     config.gives("git push; terraform plan", "pass", "");
     config.gives(
         "$tf destroy",
@@ -122,9 +128,85 @@ kpp.on("ls", function() end)"#,
     config.gives(
         "cd /; X=1 git -C d commit -am msg file",
         "ask",
-        "kpp: git commit: /,d,msg,file,true,1,ran (needs approval by init.lua:4)",
+        "kpp: git commit: /,d,msg,file,true,1,ran (needs approval by init.lua:4)
+  cd /; X=1 git -C d commit -am msg file
+            ^^^      ^^^^^^^^^^",
     );
     config.gives("ls", "pass", "");
+}
+
+#[test]
+fn an_ask_points_at_the_problem() {
+    let config = Config::new(
+        r#"kpp.ask "git push -f|--force"
+kpp.on("git reset", function(call) if call:has("--hard") then return "ask" end end)
+kpp.on("git pf", function(call) call:expand("git push -f", { args = call:positionals() }) end)
+kpp.query("(file_redirect destination: (_) @to)", function(m)
+  if m.to:value():match("%.env$") then return "ask" end
+end)
+kpp.on("boom", function() error("no") end)
+kpp.deny "dd""#,
+    );
+    let points = |command: &str, excerpt: &str| {
+        let (decision, reason) = config.bash(command);
+        assert_eq!(decision, "ask", "{command}");
+        let shown = reason.split_once('\n').map_or("", |(_, shown)| shown);
+        assert_eq!(shown, excerpt, "{command}: {reason}");
+    };
+    points("git push -f", "");
+    points("  git push -f\n", "");
+    points(
+        "cd a && git push -uf origin x",
+        "  cd a && git push -uf origin x\n          ^^^^^^^^^^^^",
+    );
+    points(
+        "git reset -q --hard",
+        "  git reset -q --hard\n  ^^^^^^^^^    ^^^^^^",
+    );
+    points("ls && git pf x", "  git push -f\n  ^^^^^^^^^^^");
+    points(
+        "ls\n  git push origin \\\n    --force\nls",
+        "  git push origin \\\n  ^^^^^^^^\n  --force\n  ^^^^^^^",
+    );
+    points(
+        "git push -f a; git push -f b",
+        "  git push -f a; git push -f b\n  ^^^^^^^^^^^    ^^^^^^^^^^^",
+    );
+    points("echo 🚀 é > .env", "  echo 🚀 é > .env\n              ^^^^");
+    points(
+        "bash -c \"git push $x -f\"",
+        "  git push $… -f\n  ^^^^^^^^    ^^",
+    );
+    points("ls; boom", "  ls; boom\n      ^^^^");
+    points(
+        &format!(
+            "echo {}; git push {} -f {}",
+            "a".repeat(90),
+            "b".repeat(90),
+            "c".repeat(90)
+        ),
+        "  …aaaaaaaaaaaaaa; git push bbbbbbbbbbbbbbb…bbbbbbbbbbbbbbb -f ccccccccccccccc…\n                   ^^^^^^^^                                 ^^",
+    );
+    let (_, both) = config.bash("git push -f a; git reset --hard b");
+    assert_eq!(
+        both,
+        "kpp: git push -f: needs approval by init.lua:2
+  git push -f a; git reset --hard b
+  ^^^^^^^^^^^
+git reset: needs approval by init.lua:3
+  git push -f a; git reset --hard b
+                 ^^^^^^^^^^^^^^^^"
+    );
+    config.gives("ls; dd x", "deny", "kpp: dd: denied by init.lua:9");
+}
+
+#[test]
+fn a_syntax_error_is_pointed_at() {
+    let config = Config::new("kpp.ask 'git push'");
+    config.asks_about(
+        "ls; echo git push )",
+        "\n  ls; echo git push )\n                    ^",
+    );
 }
 
 #[test]
