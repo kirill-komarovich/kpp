@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::{Call, DYNAMIC, Lang, Scope, Walker, is_dynamic, run};
+use super::{Call, DYNAMIC, Lang, Scope, Walker, Word, is_dynamic, run};
 
 type Env = HashMap<String, String>;
 
@@ -15,7 +15,12 @@ pub(super) fn assignment(word: &str) -> Option<(String, String)> {
         .then(|| (name.to_string(), value.to_string()))
 }
 
-fn after_options<'a>(args: &'a [String], valued: &[&str]) -> &'a [String] {
+fn joined(words: &[Word]) -> String {
+    let words: Vec<&str> = words.iter().map(|word| word.as_str()).collect();
+    words.join(" ")
+}
+
+fn after_options<'a>(args: &'a [Word], valued: &[&str]) -> &'a [Word] {
     let mut at = 0;
     while let Some(arg) = args.get(at) {
         if arg == "--" {
@@ -29,7 +34,7 @@ fn after_options<'a>(args: &'a [String], valued: &[&str]) -> &'a [String] {
     args.get(at..).unwrap_or_default()
 }
 
-fn take_assignments<'a>(mut args: &'a [String], env: &mut Env) -> &'a [String] {
+fn take_assignments<'a>(mut args: &'a [Word], env: &mut Env) -> &'a [Word] {
     while let Some((name, value)) = args.first().and_then(|a| assignment(a)) {
         env.insert(name, value);
         args = &args[1..];
@@ -40,7 +45,7 @@ fn take_assignments<'a>(mut args: &'a [String], env: &mut Env) -> &'a [String] {
 impl Walker<'_, '_> {
     pub(super) fn invoke(
         &mut self,
-        mut argv: Vec<String>,
+        mut argv: Vec<Word>,
         mut env: Env,
         stdin: Option<String>,
         scope: &mut Scope,
@@ -49,10 +54,11 @@ impl Walker<'_, '_> {
             return;
         };
         if self.lang == Lang::Zsh && first.starts_with('=') {
-            first.remove(0);
+            first.text.remove(0);
         }
         self.script.calls.push(Call {
             argv: argv.clone(),
+            lang: self.lang,
             cwd: scope.cwd.clone(),
             env: env.clone(),
         });
@@ -60,17 +66,17 @@ impl Walker<'_, '_> {
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let args = &argv[1..];
-        let inner: &[String] = match name.as_str() {
+        let inner: &[Word] = match name.as_str() {
             "cd" | "pushd" | "popd" => return change_dir(&name, args, scope),
             "set" if self.lang == Lang::Fish => return fish_set(args, scope),
             "read" => {
                 for var in args.iter().filter(|a| !a.starts_with('-')) {
-                    scope.vars.insert(var.clone(), DYNAMIC.to_string());
+                    scope.vars.insert(var.text.clone(), DYNAMIC.to_string());
                 }
                 return;
             }
             "eval" => {
-                let source = args.join(" ");
+                let source = joined(args);
                 return run(
                     &source,
                     self.lang,
@@ -118,7 +124,7 @@ impl Walker<'_, '_> {
             }
             "env" => {
                 if let Some(at) = args.iter().position(|a| a == "-S" || a == "--split-string") {
-                    let source = args[at + 1..].join(" ");
+                    let source = joined(&args[at + 1..]);
                     return run(
                         &source,
                         Lang::Bash,
@@ -133,7 +139,7 @@ impl Walker<'_, '_> {
                 let dir = options.iter().enumerate().find_map(|(i, a)| {
                     a.strip_prefix("--chdir=").map(str::to_string).or_else(|| {
                         (a == "-C" || a == "--chdir")
-                            .then(|| options.get(i + 1).cloned())
+                            .then(|| options.get(i + 1).map(|dir| dir.text.clone()))
                             .flatten()
                     })
                 });
@@ -150,7 +156,7 @@ impl Walker<'_, '_> {
                 ];
                 let mut rest = after_options(args, &valued).to_vec();
                 if !rest.is_empty() {
-                    rest.push(DYNAMIC.to_string());
+                    rest.push(Word::new(DYNAMIC));
                 }
                 return self.invoke(rest, env, None, &mut scope.clone());
             }
@@ -164,7 +170,7 @@ impl Walker<'_, '_> {
         self.invoke(inner, env, stdin, scope);
     }
 
-    fn find(&mut self, args: &[String], env: Env, scope: &Scope) {
+    fn find(&mut self, args: &[Word], env: Env, scope: &Scope) {
         let mut rest = args;
         while let Some(at) = rest
             .iter()
@@ -177,7 +183,10 @@ impl Walker<'_, '_> {
                 .unwrap_or(command.len());
             let argv = command[..end]
                 .iter()
-                .map(|a| a.replace("{}", &DYNAMIC.to_string()))
+                .map(|a| Word {
+                    text: a.replace("{}", &DYNAMIC.to_string()),
+                    place: a.place.clone(),
+                })
                 .collect();
             let mut inner = scope.clone();
             if rest[at].ends_with("dir") {
@@ -189,7 +198,7 @@ impl Walker<'_, '_> {
     }
 }
 
-fn shell_script(args: &[String], stdin: Option<String>) -> Option<String> {
+fn shell_script(args: &[Word], stdin: Option<String>) -> Option<String> {
     let mut takes_script = false;
     let mut at = 0;
     while let Some(arg) = args.get(at) {
@@ -211,17 +220,17 @@ fn shell_script(args: &[String], stdin: Option<String>) -> Option<String> {
         at += if valued { 2 } else { 1 };
     }
     match args.get(at) {
-        Some(source) if takes_script => Some(source.clone()),
+        Some(source) if takes_script => Some(source.text.clone()),
         Some(_) => None,
         None => stdin,
     }
 }
 
-fn change_dir(name: &str, args: &[String], scope: &mut Scope) {
+fn change_dir(name: &str, args: &[Word], scope: &mut Scope) {
     let target = args
         .iter()
         .find(|a| !a.starts_with('-') || a.as_str() == "-")
-        .map(String::as_str);
+        .map(|a| a.as_str());
     match (name, target) {
         ("popd", _) => {
             let dir = scope.stack.pop().flatten();
@@ -248,7 +257,7 @@ fn change_dir(name: &str, args: &[String], scope: &mut Scope) {
     }
 }
 
-fn fish_set(args: &[String], scope: &mut Scope) {
+fn fish_set(args: &[Word], scope: &mut Scope) {
     let words = after_options(args, &[]);
     let Some((name, values)) = words.split_first() else {
         return;
@@ -263,12 +272,12 @@ fn fish_set(args: &[String], scope: &mut Scope) {
         return;
     }
     if short('e') {
-        scope.vars.remove(name);
+        scope.vars.remove(&name.text);
         return;
     }
     let value = match values {
-        [value] if !short('a') && !short('p') && !is_dynamic(name) => value.clone(),
+        [value] if !short('a') && !short('p') && !is_dynamic(name) => value.text.clone(),
         _ => DYNAMIC.to_string(),
     };
-    scope.vars.insert(name.clone(), value);
+    scope.vars.insert(name.text.clone(), value);
 }

@@ -1,3 +1,5 @@
+use std::ops::{Deref, Range};
+
 use tree_sitter::Node;
 
 use super::{Lang, Scope, Walker, children};
@@ -8,6 +10,36 @@ pub const DYNAMIC: char = '\u{E000}';
 
 pub fn is_dynamic(word: &str) -> bool {
     word.contains(DYNAMIC)
+}
+
+#[derive(Debug, Clone)]
+pub struct Word {
+    pub text: String,
+    /// Where the word stands in the command the agent sent; `None` inside a nested script.
+    pub place: Option<Range<usize>>,
+}
+
+impl Word {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            place: None,
+        }
+    }
+}
+
+impl Deref for Word {
+    type Target = String;
+
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl PartialEq<str> for Word {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
 }
 
 struct Hole {
@@ -21,6 +53,13 @@ impl Walker<'_, '_> {
         let mut holes = vec![];
         self.holes(node, scope, &mut holes);
         self.unquote(node, &holes, scope)
+    }
+
+    pub(super) fn argument(&self, node: Node<'_>, scope: &Scope) -> Word {
+        Word {
+            text: self.word(node, scope),
+            place: self.nesting.editable.then(|| node.byte_range()),
+        }
     }
 
     pub(super) fn expanded(&self, node: Node<'_>, scope: &Scope) -> String {

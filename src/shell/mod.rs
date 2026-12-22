@@ -1,3 +1,4 @@
+mod edit;
 mod query;
 mod word;
 mod wrappers;
@@ -7,9 +8,10 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Language, Node, Parser};
 
+pub use edit::Edit;
 use query::Snapshot;
 pub use query::{Capture, QueryMatch, ShellQuery};
-pub use word::{DYNAMIC, is_dynamic};
+pub use word::{DYNAMIC, Word, is_dynamic};
 
 const MAX_DEPTH: usize = 8;
 
@@ -65,7 +67,8 @@ impl Lang {
 
 #[derive(Debug, Clone)]
 pub struct Call {
-    pub argv: Vec<String>,
+    pub argv: Vec<Word>,
+    pub lang: Lang,
     /// `None` when the folder is known only at run time.
     pub cwd: Option<PathBuf>,
     pub env: HashMap<String, String>,
@@ -73,7 +76,7 @@ pub struct Call {
 
 impl Call {
     pub fn program(&self) -> &str {
-        let program = &self.argv[0];
+        let program = self.argv[0].as_str();
         program.rsplit('/').next().unwrap_or(program)
     }
 }
@@ -86,7 +89,12 @@ pub struct Script {
 }
 
 pub fn parse(source: &str, lang: Lang, cwd: Option<PathBuf>, queries: &[ShellQuery]) -> Script {
-    parse_with(source, lang, cwd, HashMap::new(), queries)
+    let nesting = Nesting {
+        queries,
+        depth: 0,
+        editable: true,
+    };
+    parse_nested(source, lang, cwd, HashMap::new(), nesting)
 }
 
 pub fn parse_with(
@@ -96,13 +104,27 @@ pub fn parse_with(
     vars: HashMap<String, String>,
     queries: &[ShellQuery],
 ) -> Script {
+    let nesting = Nesting {
+        queries,
+        depth: 0,
+        editable: false,
+    };
+    parse_nested(source, lang, cwd, vars, nesting)
+}
+
+fn parse_nested(
+    source: &str,
+    lang: Lang,
+    cwd: Option<PathBuf>,
+    vars: HashMap<String, String>,
+    nesting: Nesting,
+) -> Script {
     let mut script = Script::default();
     let mut scope = Scope {
         cwd,
         vars,
         ..Scope::default()
     };
-    let nesting = Nesting { queries, depth: 0 };
     run(source, lang, &mut scope, &mut script, nesting);
     script
 }
@@ -111,12 +133,14 @@ pub fn parse_with(
 struct Nesting<'a> {
     queries: &'a [ShellQuery],
     depth: usize,
+    editable: bool,
 }
 
 impl Nesting<'_> {
     fn deeper(self) -> Self {
         Self {
             depth: self.depth + 1,
+            editable: false,
             ..self
         }
     }
@@ -392,13 +416,13 @@ impl<'t> Walker<'_, 't> {
                     env.insert(name, value);
                 }
                 ("herestring_redirect", _) => stdin = self.herestring(child.node, scope),
-                (_, Some("name" | "argument")) => argv.push(self.word(child.node, scope)),
+                (_, Some("name" | "argument")) => argv.push(self.argument(child.node, scope)),
                 _ => {}
             }
         }
         if let Some(at) = self.tails.iter().position(|t| t.command == node.id()) {
             let tail = self.tails.remove(at);
-            argv.extend(tail.more.iter().map(|n| self.word(*n, scope)));
+            argv.extend(tail.more.iter().map(|n| self.argument(*n, scope)));
             for redirect in tail.redirects {
                 self.substitutions(redirect, scope);
                 stdin = self.stdin(redirect, scope).or(stdin);

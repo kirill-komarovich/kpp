@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use crate::shell::Word;
+
 use super::pattern::Pattern;
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +39,7 @@ pub struct Opt {
 pub struct Args {
     options: Vec<Opt>,
     positionals: Vec<String>,
+    places: Vec<usize>,
     abbreviated: bool,
     skipped: usize,
 }
@@ -44,18 +47,19 @@ pub struct Args {
 impl Args {
     /// An option before the subcommand means something else after it (`git -C dir`, `git switch
     /// -C name`), so each subcommand has its own spec.
-    pub fn read(program: &str, args: &[String], specs: &Programs) -> Self {
+    pub fn read(program: &str, args: &[Word], specs: &Programs) -> Self {
         let root = specs.0.get(program).cloned().unwrap_or_default();
         let mut found = Self {
             options: vec![],
             positionals: vec![],
+            places: vec![],
             abbreviated: root.abbreviated,
             skipped: 0,
         };
         let mut valued = root.valued;
         let mut path = program.to_string();
-        let mut words = args.iter();
-        while let Some(word) = words.next() {
+        let mut words = args.iter().map(|word| word.as_str()).enumerate();
+        while let Some((at, word)) = words.next() {
             let depth = found.positionals.len();
             let mut add = |name: &str, value: Option<String>| {
                 found.options.push(Opt {
@@ -67,11 +71,15 @@ impl Args {
             let takes_value = |name: &str| valued.iter().any(|v| v == name);
             if word == "--" {
                 add(word, None);
-                found.positionals.extend(words.cloned());
+                for (at, word) in words {
+                    found.positionals.push(word.to_string());
+                    found.places.push(at);
+                }
                 break;
             }
             if !word.starts_with('-') || word == "-" {
-                found.positionals.push(word.clone());
+                found.positionals.push(word.to_string());
+                found.places.push(at);
                 path = format!("{path} {word}");
                 match specs.0.get(&path) {
                     Some(spec) => valued = spec.valued.clone(),
@@ -81,7 +89,7 @@ impl Args {
                 continue;
             }
             if takes_value(word) {
-                add(word, words.next().cloned());
+                add(word, words.next().map(|(_, value)| value.to_string()));
                 continue;
             }
             match word.split_once('=') {
@@ -96,7 +104,7 @@ impl Args {
                 let rest = &word[at + letter.len_utf8()..];
                 if takes_value(&name) {
                     let value = if rest.is_empty() {
-                        words.next().cloned()
+                        words.next().map(|(_, value)| value.to_string())
                     } else {
                         Some(rest.to_string())
                     };
@@ -112,6 +120,11 @@ impl Args {
     pub fn after(mut self, words: usize) -> Self {
         self.skipped = words;
         self
+    }
+
+    /// Indexes, among all arguments, of the words the pattern matched.
+    pub fn matched(&self) -> &[usize] {
+        &self.places[..self.skipped]
     }
 
     pub fn positionals(&self) -> &[String] {

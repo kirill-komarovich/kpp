@@ -11,7 +11,15 @@ fn calls(source: &str, lang: Lang) -> Vec<String> {
                 .cwd
                 .as_ref()
                 .map_or("?".into(), |p| p.display().to_string());
-            format!("{cwd}: {}", c.argv.join("|").replace(DYNAMIC, "?"))
+            format!(
+                "{cwd}: {}",
+                c.argv
+                    .iter()
+                    .map(|w| w.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|")
+                    .replace(DYNAMIC, "?")
+            )
         })
         .collect()
 }

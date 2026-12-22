@@ -54,7 +54,11 @@ Return `"ask"` or `"deny"` and an optional detail, or nothing to pass.
 | `call:value("-m", "--message")` | The value of the first one given |
 | `call:positionals()` | Arguments after the words that aren't options |
 | `call:run { "git", … }` | Runs in the call's folder; returns stdout (`nil` if it failed) and the exit code |
+| `call:insert("--flag", "value")` | Adds arguments right after the words |
+| `call:replace("program", …)` | Puts these in place of the program and the words, keeping its other arguments |
 | `call:expand(source, { args, cwd, env, shell })` | Runs all rules on another script, for aliases |
+
+`insert` and `replace` quote for the shell and leave the rest of the command as written; the other rules see the command as it was. Inside a nested script such as `sh -c "…"` there is nothing to edit, so they fail, which asks.
 
 `kpp.run(argv, { cwd = … })` runs a program anywhere. `kpp.project(dir)` returns the project and settings of a folder. `kpp.unknown(word)` tells whether part of a word is known only at run time.
 

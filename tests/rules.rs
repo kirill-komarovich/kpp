@@ -302,3 +302,70 @@ fn bad_projects_ask() {
         "can't be named @project",
     );
 }
+
+#[test]
+fn rules_edit_commands() {
+    let config = Config::new(
+        r#"kpp.program("web", { valued = { "-s" } })
+kpp.on("web open", function(call) call:insert("--profile", "it's me") end)
+kpp.on("web repl", function(call) call:replace("env", "ID=1", "/x y/repl") end)
+kpp.on("two", function(call) call:insert("a") call:insert("b") end)
+kpp.on("clash", function(call) call:replace("a") call:replace("b") end)
+kpp.ask "rm"
+kpp.deny "dd""#,
+    );
+    let edited = |command: &str| {
+        let event = json!({"tool_name": "Bash", "tool_input": {"command": command, "timeout": 5}});
+        let out = config.kpp(&["claude"], &event.to_string());
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let answer = answer["hookSpecificOutput"].clone();
+        let input = &answer["updatedInput"];
+        assert!(input.is_null() || input["timeout"] == 5);
+        let decision = answer["permissionDecision"].as_str().unwrap_or("none");
+        (
+            decision.to_string(),
+            input["command"].as_str().unwrap_or("-").to_string(),
+        )
+    };
+    for (command, decision, result) in [
+        (
+            "web open 'u r l'",
+            "none",
+            r"web open --profile 'it'\''s me' 'u r l'",
+        ),
+        (
+            "web -s open open x",
+            "none",
+            r"web -s open open --profile 'it'\''s me' x",
+        ),
+        (
+            "cd /; timeout 5 \"web\"  open x | tail",
+            "none",
+            r#"cd /; timeout 5 "web"  open --profile 'it'\''s me' x | tail"#,
+        ),
+        (
+            "web -s 1 repl -e 'x' <<< y",
+            "none",
+            "env ID=1 '/x y/repl' -s 1 -e 'x' <<< y",
+        ),
+        (
+            "é=1; web repl; web repl",
+            "none",
+            "é=1; env ID=1 '/x y/repl'; env ID=1 '/x y/repl'",
+        ),
+        ("two c", "none", "two a b c"),
+        ("rm x; two", "ask", "rm x; two a b"),
+        ("dd; two", "deny", "dd; two a b"),
+        ("sh -c 'web repl'", "ask", "-"),
+        ("$w repl", "ask", "-"),
+        ("clash", "ask", "a"),
+    ] {
+        assert_eq!(
+            edited(command),
+            (decision.into(), result.into()),
+            "{command}"
+        );
+    }
+    config.asks_about("sh -c 'web repl'", "run the command directly");
+    config.asks_about("clash", "two rules edit the same words");
+}

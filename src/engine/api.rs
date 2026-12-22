@@ -6,7 +6,7 @@ use mlua::{
     UserDataMethods, Value, Variadic,
 };
 
-use crate::shell::{self, Call, Lang, QueryMatch, ShellQuery, is_dynamic};
+use crate::shell::{self, Call, Edit, Lang, QueryMatch, ShellQuery, Word, is_dynamic};
 use crate::verdict::Decision;
 
 use super::args::{Args, Spec};
@@ -17,6 +17,7 @@ pub struct LuaCall {
     pub call: Call,
     pub args: Args,
     pub words: Vec<String>,
+    pub certain: bool,
     pub state: Rc<State>,
 }
 
@@ -133,6 +134,37 @@ pub fn install(lua: &Lua, state: &Rc<State>) -> Result<()> {
     package.get::<Table>("loaded")?.set("kpp", kpp)
 }
 
+fn texts(words: &[Word]) -> Vec<String> {
+    words.iter().map(|word| word.text.clone()).collect()
+}
+
+impl LuaCall {
+    fn edit(&self, words: &[String], edit: impl Fn(&[Edit], String) -> Vec<Edit>) -> Result<()> {
+        if words.iter().any(|word| is_dynamic(word)) {
+            return Err(Error::runtime("can't add a word known only at run time"));
+        }
+        let matched = self.args.matched().iter().map(|at| at + 1);
+        let places = std::iter::once(0)
+            .chain(matched)
+            .map(|at| self.call.argv[at].place.clone().map(Edit::delete))
+            .collect::<Option<Vec<_>>>()
+            .filter(|_| self.certain)
+            .ok_or_else(|| Error::runtime("can't edit it there; run the command directly"))?;
+        let quoted: Vec<String> = words
+            .iter()
+            .map(|word| self.call.lang.quote(word))
+            .collect();
+        let mut edits = self.state.edits.borrow_mut();
+        for edit in edit(&places, quoted.join(" ")) {
+            if edits.iter().any(|other| other.overlaps(&edit)) {
+                return Err(Error::runtime("two rules edit the same words"));
+            }
+            edits.push(edit);
+        }
+        Ok(())
+    }
+}
+
 fn only_keys(table: &Table, known: &[&str]) -> Result<()> {
     for pair in table.pairs::<Value, Value>() {
         if let Value::String(key) = pair?.0 {
@@ -206,7 +238,7 @@ fn run_process(
 impl UserData for LuaCall {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("program", |_, this| Ok(this.call.program().to_string()));
-        fields.add_field_method_get("args", |_, this| Ok(this.call.argv[1..].to_vec()));
+        fields.add_field_method_get("args", |_, this| Ok(texts(&this.call.argv[1..])));
         fields.add_field_method_get("words", |_, this| Ok(this.words.clone()));
         fields.add_field_method_get("env", |_, this| Ok(this.call.env.clone()));
         fields.add_field_method_get("cwd", |_, this| {
@@ -241,6 +273,24 @@ impl UserData for LuaCall {
         methods.add_method("positionals", |_, this, ()| {
             Ok(this.args.positionals().to_vec())
         });
+        methods.add_method("insert", |_, this, words: Variadic<String>| {
+            this.edit(&words, |places, words| {
+                vec![Edit::insert(
+                    places[places.len() - 1].range.end,
+                    format!(" {words}"),
+                )]
+            })
+        });
+        methods.add_method("replace", |_, this, words: Variadic<String>| {
+            if words.is_empty() {
+                return Err(Error::runtime("replace needs a program"));
+            }
+            this.edit(&words, |places, words| {
+                let mut edits = places.to_vec();
+                edits[0].text = words;
+                edits
+            })
+        });
         methods.add_method("run", |_, this, argv: Vec<String>| {
             let Some(cwd) = this.call.cwd.clone() else {
                 return Err(Error::runtime("its folder is known only at run time"));
@@ -273,7 +323,7 @@ impl UserData for LuaCall {
                     .get::<Option<Vec<String>>>("args")?
                     .unwrap_or_default();
                 if let Some(last) = script.calls.last_mut() {
-                    last.argv.extend(more);
+                    last.argv.extend(more.into_iter().map(Word::new));
                 }
                 this.state.expand(lua, script)
             },

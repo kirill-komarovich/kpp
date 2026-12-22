@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use mlua::{Function, HookTriggers, Lua, MultiValue, Table, Value, VmState};
 
-use crate::shell::{self, Call, Lang, QueryMatch, ShellQuery};
+use crate::shell::{self, Call, Edit, Lang, QueryMatch, ShellQuery};
 use crate::verdict::{Decision, Verdict};
 use api::{LuaCall, LuaMatch};
 use args::Programs;
@@ -45,6 +45,7 @@ struct State {
     programs: RefCell<Programs>,
     projects: RefCell<Projects>,
     verdict: RefCell<Verdict>,
+    edits: RefCell<Vec<Edit>>,
     expansions: Cell<usize>,
     deadline: Instant,
 }
@@ -78,6 +79,7 @@ impl Engine {
             programs: RefCell::default(),
             projects: RefCell::default(),
             verdict: RefCell::default(),
+            edits: RefCell::default(),
             expansions: Cell::new(0),
             deadline: Instant::now() + TIME_LIMIT,
         });
@@ -120,10 +122,13 @@ impl Engine {
         format!("{rules} rules in {}", self.state.config.display())
     }
 
-    pub fn check_source(&self, source: &str, lang: Lang, cwd: Option<PathBuf>) {
+    /// Returns the command as the rules edited it, or `None` when they left it alone.
+    pub fn check_source(&self, source: &str, lang: Lang, cwd: Option<PathBuf>) -> Option<String> {
         let queries = self.state.queries.borrow().clone();
         let script = shell::parse(source, lang, cwd, &queries);
         self.state.check_script(&self.lua, script);
+        let edits = self.state.edits.take();
+        (!edits.is_empty()).then(|| Edit::apply_all(edits, source))
     }
 
     pub fn verdict(&self) -> Verdict {
@@ -202,6 +207,7 @@ impl State {
                         call: call.clone(),
                         args,
                         words,
+                        certain,
                         state: self.clone(),
                     };
                     let answer = lua

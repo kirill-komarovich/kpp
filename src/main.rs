@@ -46,25 +46,30 @@ fn claim_stdout() -> std::io::Result<File> {
     Ok(File::from(answers))
 }
 
+fn asking(reason: impl Into<String>) -> claude::Checked {
+    claude::Checked {
+        verdict: Verdict::asking(reason),
+        input: None,
+    }
+}
+
 fn hook() -> ExitCode {
     let Ok(mut answers) = claim_stdout() else {
         return ExitCode::from(2);
     };
-    let verdict = guarded(|| {
+    let checked = guarded(|| {
         let mut input = String::new();
         std::io::stdin()
             .read_to_string(&mut input)
             .map_err(|e| e.to_string())?;
         claude::check(&input)
     });
-    let verdict = match verdict {
-        Some(Ok(verdict)) => verdict,
-        Some(Err(problem)) => {
-            Verdict::asking(format!("kpp couldn't read the hook event: {problem}"))
-        }
-        None => Verdict::asking("kpp crashed on this call"),
+    let checked = match checked {
+        Some(Ok(checked)) => checked,
+        Some(Err(problem)) => asking(format!("kpp couldn't read the hook event: {problem}")),
+        None => asking("kpp crashed on this call"),
     };
-    match claude::answer(&verdict).map(|answer| writeln!(answers, "{answer}")) {
+    match claude::answer(checked).map(|answer| writeln!(answers, "{answer}")) {
         Some(Err(_)) => ExitCode::from(2),
         _ => ExitCode::SUCCESS,
     }
@@ -98,8 +103,9 @@ fn check(args: &[String]) -> ExitCode {
 
 fn check_command(command: Option<&str>, shell: Lang, cwd: Option<PathBuf>) -> ExitCode {
     let engine = Engine::load();
+    let mut edited = None;
     if let Some(command) = command {
-        engine.check_source(command, shell, cwd);
+        edited = engine.check_source(command, shell, cwd);
     } else {
         println!("{}", engine.summary());
     }
@@ -107,6 +113,9 @@ fn check_command(command: Option<&str>, shell: Lang, cwd: Option<PathBuf>) -> Ex
         Some((decision, reason)) => println!("{}: {reason}", decision.word()),
         None if command.is_some() => println!("pass"),
         None => {}
+    }
+    if let Some(edited) = edited {
+        println!("runs as: {edited}");
     }
     ExitCode::SUCCESS
 }
