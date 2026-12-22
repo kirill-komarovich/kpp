@@ -1,0 +1,377 @@
+mod word;
+mod wrappers;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use tree_sitter::{Language, Node, Parser};
+
+pub use word::{DYNAMIC, is_dynamic};
+
+const MAX_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lang {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl Lang {
+    fn grammar(self) -> Language {
+        match self {
+            Lang::Bash => tree_sitter_bash::LANGUAGE.into(),
+            Lang::Zsh => tree_sitter_zsh::LANGUAGE.into(),
+            Lang::Fish => tree_sitter_fish::language(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub argv: Vec<String>,
+    /// `None` when the folder is known only at run time.
+    pub cwd: Option<PathBuf>,
+    pub env: HashMap<String, String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Script {
+    pub calls: Vec<Call>,
+    pub unparsed: Vec<String>,
+}
+
+pub fn parse(source: &str, lang: Lang, cwd: Option<PathBuf>) -> Script {
+    let mut script = Script::default();
+    let mut scope = Scope {
+        cwd,
+        ..Scope::default()
+    };
+    run(source, lang, &mut scope, &mut script, 0);
+    script
+}
+
+#[derive(Debug, Clone, Default)]
+struct Scope {
+    cwd: Option<PathBuf>,
+    previous: Option<PathBuf>,
+    stack: Vec<Option<PathBuf>>,
+    vars: HashMap<String, String>,
+}
+
+impl Scope {
+    fn var(&self, name: &str) -> String {
+        if let Some(value) = self.vars.get(name) {
+            return value.clone();
+        }
+        let known = match name {
+            "HOME" => std::env::var("HOME").ok(),
+            "PWD" => self.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        known.unwrap_or_else(|| DYNAMIC.to_string())
+    }
+
+    fn resolve(&self, dir: &str) -> Option<PathBuf> {
+        if is_dynamic(dir) {
+            return None;
+        }
+        let dir = PathBuf::from(dir);
+        if dir.is_absolute() {
+            return Some(dir);
+        }
+        self.cwd.as_ref().map(|cwd| cwd.join(dir))
+    }
+
+    fn enter(&mut self, dir: Option<PathBuf>) {
+        self.previous = std::mem::replace(&mut self.cwd, dir);
+    }
+
+    fn join(&mut self, other: Scope) {
+        if self.cwd != other.cwd {
+            self.cwd = None;
+        }
+        if self.previous != other.previous {
+            self.previous = None;
+        }
+        for (name, value) in other.vars {
+            if self.vars.get(&name) != Some(&value) {
+                self.vars.insert(name, DYNAMIC.to_string());
+            }
+        }
+    }
+}
+
+fn run(source: &str, lang: Lang, scope: &mut Scope, script: &mut Script, depth: usize) {
+    if depth > MAX_DEPTH {
+        script.unparsed.push(source.to_string());
+        return;
+    }
+    // tree-sitter-fish reports an error for a last line without its newline.
+    let source = format!("{source}\n");
+    let mut parser = Parser::new();
+    parser
+        .set_language(&lang.grammar())
+        .expect("grammar matches the tree-sitter version");
+    let tree = parser.parse(&source, None).expect("parser has a language");
+    if tree.root_node().has_error() {
+        script.unparsed.push(source.clone());
+    }
+    let mut walker = Walker {
+        source: &source,
+        lang,
+        script,
+        depth,
+    };
+    walker.walk(tree.root_node(), scope);
+}
+
+struct Walker<'a> {
+    source: &'a str,
+    lang: Lang,
+    script: &'a mut Script,
+    depth: usize,
+}
+
+struct Child<'t> {
+    node: Node<'t>,
+    field: Option<&'t str>,
+}
+
+fn children(node: Node<'_>) -> Vec<Child<'_>> {
+    let mut cursor = node.walk();
+    let mut found = vec![];
+    if cursor.goto_first_child() {
+        loop {
+            found.push(Child {
+                node: cursor.node(),
+                field: cursor.field_name(),
+            });
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn is_substitution(node: Node<'_>) -> bool {
+    matches!(node.kind(), "command_substitution" | "process_substitution")
+}
+
+impl Walker<'_> {
+    fn walk(&mut self, node: Node<'_>, scope: &mut Scope) {
+        match node.kind() {
+            "command" => self.command(node, &[], None, scope),
+            "redirected_statement" => self.redirected(node, scope),
+            "variable_assignment" => {
+                self.substitutions(node, scope);
+                let (name, value) = self.assignment(node, scope);
+                scope.vars.insert(name, value);
+            }
+            "unset_command" => {
+                for child in children(node).iter().filter(|c| c.node.is_named()) {
+                    scope.vars.remove(self.text(child.node));
+                }
+            }
+            "subshell"
+            | "command_substitution"
+            | "process_substitution"
+            | "coprocess_statement" => {
+                self.walk_children(node, &mut scope.clone());
+            }
+            "function_definition" => {
+                let mut body = scope.clone();
+                body.cwd = None;
+                self.walk_children(node, &mut body);
+            }
+            "pipeline" | "pipe" => {
+                for child in children(node) {
+                    self.walk(child.node, &mut scope.clone());
+                }
+            }
+            "list" | "conditional_execution" => self.and_or(node, scope),
+            "if_statement" | "case_statement" | "switch_statement" => self.branches(node, scope),
+            "for_statement"
+            | "terse_for_statement"
+            | "c_style_for_statement"
+            | "while_statement"
+            | "repeat_statement" => {
+                let mut body = scope.clone();
+                for child in children(node) {
+                    if child.field == Some("variable") {
+                        let name = self.text(child.node).to_string();
+                        body.vars.insert(name, DYNAMIC.to_string());
+                    } else {
+                        self.walk(child.node, &mut body);
+                    }
+                }
+                scope.join(body);
+            }
+            _ => self.walk_children(node, scope),
+        }
+    }
+
+    fn walk_children(&mut self, node: Node<'_>, scope: &mut Scope) {
+        for child in children(node) {
+            self.walk(child.node, scope);
+        }
+    }
+
+    fn and_or(&mut self, node: Node<'_>, scope: &mut Scope) {
+        let mut on_failure = false;
+        for child in children(node) {
+            match child.node.kind() {
+                "||" | "or" => on_failure = true,
+                "&&" | "and" => on_failure = false,
+                _ if on_failure => {
+                    let mut other = scope.clone();
+                    self.walk(child.node, &mut other);
+                    scope.join(other);
+                }
+                _ => self.walk(child.node, scope),
+            }
+        }
+    }
+
+    fn branches(&mut self, node: Node<'_>, scope: &mut Scope) {
+        let mut entry = scope.clone();
+        let mut ends = vec![];
+        for child in children(node) {
+            if matches!(
+                child.node.kind(),
+                "elif_clause" | "else_if_clause" | "else_clause" | "case_item" | "case_clause"
+            ) {
+                let mut branch = entry.clone();
+                self.walk(child.node, &mut branch);
+                ends.push(branch);
+            } else {
+                self.walk(child.node, scope);
+                if child.field == Some("condition") {
+                    entry = scope.clone();
+                }
+            }
+        }
+        ends.push(entry);
+        ends.into_iter().for_each(|end| scope.join(end));
+    }
+
+    fn substitutions(&mut self, node: Node<'_>, scope: &Scope) {
+        for child in children(node) {
+            if is_substitution(child.node) {
+                self.walk(child.node, &mut scope.clone());
+            } else {
+                self.substitutions(child.node, scope);
+            }
+        }
+    }
+
+    fn assignment(&self, node: Node<'_>, scope: &Scope) -> (String, String) {
+        let name = node
+            .child_by_field_name("name")
+            .map_or("", |n| self.text(n))
+            .to_string();
+        let plain = self.text(node)[name.len()..].starts_with('=');
+        let value = match node.child_by_field_name("value") {
+            Some(value) if plain && value.kind() != "array" => self.word(value, scope),
+            None if plain => String::new(),
+            _ => DYNAMIC.to_string(),
+        };
+        (name, value)
+    }
+
+    fn command(
+        &mut self,
+        node: Node<'_>,
+        more: &[Node<'_>],
+        stdin: Option<String>,
+        scope: &mut Scope,
+    ) {
+        self.substitutions(node, scope);
+        let mut env = scope.vars.clone();
+        let mut argv = vec![];
+        let mut stdin = stdin;
+        for child in children(node) {
+            match (child.node.kind(), child.field) {
+                ("variable_assignment", _) => {
+                    let (name, value) = self.assignment(child.node, scope);
+                    env.insert(name, value);
+                }
+                ("herestring_redirect", _) => stdin = self.herestring(child.node, scope),
+                (_, Some("name" | "argument")) => argv.push(self.word(child.node, scope)),
+                _ => {}
+            }
+        }
+        argv.extend(more.iter().map(|n| self.word(*n, scope)));
+        if self.lang == Lang::Fish {
+            while let Some((name, value)) = argv.first().and_then(|a| wrappers::assignment(a)) {
+                env.insert(name, value);
+                argv.remove(0);
+            }
+        }
+        self.invoke(argv, env, stdin, scope);
+    }
+
+    fn herestring(&self, node: Node<'_>, scope: &Scope) -> Option<String> {
+        children(node)
+            .iter()
+            .find(|c| c.node.is_named())
+            .map(|c| self.word(c.node, scope))
+    }
+
+    fn redirected(&mut self, node: Node<'_>, scope: &mut Scope) {
+        let mut more = vec![];
+        let mut stdin = None;
+        let mut then = vec![];
+        let mut body = None;
+        for child in children(node) {
+            match child.node.kind() {
+                "file_redirect" => {
+                    self.substitutions(child.node, scope);
+                    // The grammar reads words after a redirect's target as more targets.
+                    more.extend(
+                        children(child.node)
+                            .iter()
+                            .filter(|c| c.field == Some("destination"))
+                            .skip(1)
+                            .map(|c| c.node),
+                    );
+                }
+                "herestring_redirect" => {
+                    self.substitutions(child.node, scope);
+                    stdin = self.herestring(child.node, scope);
+                }
+                "heredoc_redirect" => {
+                    for part in children(child.node) {
+                        match (part.node.kind(), part.field) {
+                            ("heredoc_body", _) => {
+                                self.substitutions(part.node, scope);
+                                stdin = Some(self.expanded(part.node, scope));
+                            }
+                            ("heredoc_start" | "heredoc_end", _) => {}
+                            (_, Some("argument")) => more.push(part.node),
+                            _ => then.push(part.node),
+                        }
+                    }
+                }
+                _ if child.field == Some("body") => body = Some(child.node),
+                _ => {}
+            }
+        }
+        match body {
+            Some(body) if body.kind() == "command" => self.command(body, &more, stdin, scope),
+            Some(body) => self.walk(body, scope),
+            None => {}
+        }
+        for node in then {
+            self.walk(node, scope);
+        }
+    }
+
+    fn text(&self, node: Node<'_>) -> &str {
+        &self.source[node.byte_range()]
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,145 @@
+use super::*;
+
+fn calls(source: &str, lang: Lang) -> Vec<String> {
+    let script = parse(source, lang, Some("/repo".into()));
+    script
+        .calls
+        .iter()
+        .map(|c| {
+            let cwd = c
+                .cwd
+                .as_ref()
+                .map_or("?".into(), |p| p.display().to_string());
+            format!("{cwd}: {}", c.argv.join("|").replace(DYNAMIC, "?"))
+        })
+        .collect()
+}
+
+#[track_caller]
+fn check(langs: &[Lang], source: &str, expected: &[&str]) {
+    for lang in langs {
+        assert_eq!(calls(source, *lang), expected, "{lang:?}: {source}");
+    }
+}
+
+const POSIX: &[Lang] = &[Lang::Bash, Lang::Zsh];
+const ALL: &[Lang] = &[Lang::Bash, Lang::Zsh, Lang::Fish];
+
+#[test]
+fn quotes_come_off() {
+    check(
+        ALL,
+        r#"git -c user.name="a b" commit -m 'x y'"#,
+        &["/repo: git|-c|user.name=a b|commit|-m|x y"],
+    );
+    check(ALL, r#""git" c\ d"#, &["/repo: git|c d"]);
+    check(ALL, "git \\\ncommit", &["/repo: git|commit"]);
+    check(
+        POSIX,
+        r#"g""it "a\"b\c" $'x\ty'"#,
+        &["/repo: git|a\"b\\c|x\ty"],
+    );
+}
+
+#[test]
+fn text_is_not_a_command() {
+    check(
+        ALL,
+        "echo 'git commit' # git commit",
+        &["/repo: echo|git commit"],
+    );
+    check(POSIX, "cat <<EOF\ngit commit\nEOF", &["/repo: cat"]);
+}
+
+#[test]
+fn control_flow_is_walked() {
+    check(POSIX, "if a; then git b; fi", &["/repo: a", "/repo: git|b"]);
+    check(
+        &[Lang::Fish],
+        "if a; git b; end",
+        &["/repo: a", "/repo: git|b"],
+    );
+    check(POSIX, "! git b", &["/repo: git|b"]);
+    check(POSIX, "x=$(git b)", &["/repo: git|b"]);
+    check(POSIX, "f() { git b; }", &["?: git|b"]);
+    check(
+        &[Lang::Zsh],
+        "echo ${(f)x}; git b **/*(.)",
+        &["/repo: echo|?", "/repo: git|b|**/*(.)"],
+    );
+}
+
+#[test]
+fn folders_are_followed() {
+    check(ALL, "cd a && git b", &["/repo/a: git|b"]);
+    check(ALL, "cd /a; cd -; git b", &["/repo: git|b"]);
+    check(ALL, "cd $x; git b", &["?: git|b"]);
+    check(
+        POSIX,
+        "(cd /a; git b); git c",
+        &["/a: git|b", "/repo: git|c"],
+    );
+    check(POSIX, "pushd /a; popd; git b", &["/repo: git|b"]);
+    check(
+        POSIX,
+        "if a; then cd /b; fi; git c",
+        &["/repo: a", "?: git|c"],
+    );
+    check(POSIX, "cd /a || exit; git b", &["/a: exit", "/a: git|b"]);
+}
+
+#[test]
+fn variables_are_followed() {
+    check(POSIX, "g=git; $g b", &["/repo: git|b"]);
+    check(&[Lang::Fish], "set -l g git; $g b", &["/repo: git|b"]);
+    check(
+        POSIX,
+        "g=echo; if a; then g=git; fi; $g b",
+        &["/repo: a", "/repo: ?|b"],
+    );
+    check(POSIX, "for g in a b; do $g c; done", &["/repo: ?|c"]);
+}
+
+#[test]
+fn wrappers_come_off() {
+    for wrapped in [
+        "timeout -k 1 5 git b",
+        "env -u X A=1 git b",
+        "sudo -u me git b",
+        "nohup nice -n 5 git b",
+        "command git b",
+        "time git b",
+        "mise exec node -- git b",
+        "sh -c 'git b'",
+        "bash -lc 'git b'",
+        "fish -c 'git b'",
+        "eval 'git b'",
+    ] {
+        check(POSIX, wrapped, &["/repo: git|b"]);
+    }
+    check(
+        POSIX,
+        "ls | xargs -n 1 git b",
+        &["/repo: ls", "/repo: git|b|?"],
+    );
+    check(POSIX, r"find . -exec git b {} \;", &["/repo: git|b|?"]);
+    check(POSIX, "env -C /a git b", &["/a: git|b"]);
+    check(POSIX, "bash <<EOF\ngit b\nEOF", &["/repo: git|b"]);
+    check(POSIX, "bash <<< 'git b'", &["/repo: git|b"]);
+    check(POSIX, "command -v git", &[]);
+}
+
+#[test]
+fn words_after_a_redirect_stay_arguments() {
+    check(
+        POSIX,
+        "git push >/dev/null --force",
+        &["/repo: git|push|--force"],
+    );
+}
+
+#[test]
+fn syntax_errors_are_reported() {
+    assert!(!parse("git commit \"x", Lang::Zsh, None).unparsed.is_empty());
+    assert!(parse("git commit", Lang::Fish, None).unparsed.is_empty());
+}
