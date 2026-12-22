@@ -5,17 +5,21 @@ A checkpoint for the commands AI agents run. kpp reads each shell command with t
 ## Install
 
 ```sh
-cargo install --path .
+mise use -g github:kirill-komarovich/kpp
 ```
+
+Or take a binary for macOS or Linux from the [releases](https://github.com/kirill-komarovich/kpp/releases), or build one with `cargo install --git https://github.com/kirill-komarovich/kpp`.
 
 For Claude Code, add to `settings.json`:
 
 ```json
 { "hooks": { "PreToolUse": [{
   "matcher": "Bash|EnterWorktree|Agent",
-  "hooks": [{ "type": "command", "command": "kpp claude", "timeout": 10 }]
+  "hooks": [{ "type": "command", "command": "kpp claude || exit 2", "timeout": 10 }]
 }] } }
 ```
+
+Claude Code runs a command when its hook fails; `|| exit 2` blocks it instead, so a missing kpp never leaves you unguarded.
 
 ## Rules
 
