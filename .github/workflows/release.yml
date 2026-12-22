@@ -30,7 +30,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
@@ -44,8 +44,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked --target ${{ matrix.target }}
-      - if: matrix.target != 'x86_64-apple-darwin'
-        run: |
+      - run: |
           mkdir config
           echo 'require("kpp").deny "git push -f"' > config/init.lua
           test "$(KPP_CONFIG=config target/${{ matrix.target }}/release/kpp check 'git push -f')" = "deny: git push -f: denied by init.lua:1"
