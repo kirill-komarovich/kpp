@@ -37,7 +37,7 @@ fn take_assignments<'a>(mut args: &'a [String], env: &mut Env) -> &'a [String] {
     args
 }
 
-impl Walker<'_> {
+impl Walker<'_, '_> {
     pub(super) fn invoke(
         &mut self,
         mut argv: Vec<String>,

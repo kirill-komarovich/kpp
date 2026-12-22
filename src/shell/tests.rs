@@ -161,3 +161,27 @@ fn syntax_errors_are_reported() {
             .is_empty()
     );
 }
+
+#[test]
+fn redirects_belong_to_the_last_command_of_a_list() {
+    let last = |source: &str| calls(source, Lang::Zsh).last().unwrap().clone();
+    for lang in POSIX {
+        let calls = calls("cd /a && bash <<EOF\ngit b\nEOF", *lang);
+        assert_eq!(calls.last().unwrap(), "/a: git|b", "{lang:?}");
+    }
+    assert_eq!(last("cd /a && bash <<< 'git b'"), "/a: git|b");
+    assert_eq!(
+        last("cd /a && git push >/dev/null --force"),
+        "/a: git|push|--force"
+    );
+    assert_eq!(
+        last("ls | git push >/dev/null --force"),
+        "/repo: git|push|--force"
+    );
+    assert_eq!(last("x=1; cd /a && ls > $(git b)"), "/a: ls");
+    assert_eq!(calls("cd /a && ls > $(git b)", Lang::Zsh)[0], "/a: git|b");
+    assert_eq!(
+        calls("(cd /a; ls) > $(git b)", Lang::Zsh)[0],
+        "/repo: git|b"
+    );
+}

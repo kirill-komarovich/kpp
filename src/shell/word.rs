@@ -16,7 +16,7 @@ struct Hole {
     value: String,
 }
 
-impl Walker<'_> {
+impl Walker<'_, '_> {
     pub(super) fn word(&self, node: Node<'_>, scope: &Scope) -> String {
         let mut holes = vec![];
         self.holes(node, scope, &mut holes);

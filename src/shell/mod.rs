@@ -194,18 +194,26 @@ fn run(source: &str, lang: Lang, scope: &mut Scope, script: &mut Script, nesting
         script,
         nesting,
         snapshots: vec![],
+        tails: vec![],
     };
     let start = scope.clone();
     walker.walk(tree.root_node(), scope);
     walker.matches(tree.root_node(), nesting.queries, &start);
 }
 
-struct Walker<'a> {
+struct Walker<'a, 't> {
     source: &'a str,
     lang: Lang,
     script: &'a mut Script,
     nesting: Nesting<'a>,
     snapshots: Vec<Snapshot>,
+    tails: Vec<Tail<'t>>,
+}
+
+struct Tail<'t> {
+    command: usize,
+    more: Vec<Node<'t>>,
+    redirects: Vec<Node<'t>>,
 }
 
 struct Child<'t> {
@@ -230,12 +238,23 @@ fn children(node: Node<'_>) -> Vec<Child<'_>> {
     found
 }
 
+fn last_command(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "command" => Some(node),
+        "list" | "pipeline" | "negated_command" => {
+            let count = u32::try_from(node.named_child_count()).ok()?;
+            last_command(node.named_child(count.checked_sub(1)?)?)
+        }
+        _ => None,
+    }
+}
+
 fn is_substitution(node: Node<'_>) -> bool {
     matches!(node.kind(), "command_substitution" | "process_substitution")
 }
 
-impl Walker<'_> {
-    fn walk(&mut self, node: Node<'_>, scope: &mut Scope) {
+impl<'t> Walker<'_, 't> {
+    fn walk(&mut self, node: Node<'t>, scope: &mut Scope) {
         if !self.nesting.queries.is_empty() && node.is_named() {
             self.snapshots.push(Snapshot {
                 range: node.byte_range(),
@@ -243,7 +262,7 @@ impl Walker<'_> {
             });
         }
         match node.kind() {
-            "command" => self.command(node, &[], None, scope),
+            "command" => self.command(node, scope),
             "redirected_statement" => self.redirected(node, scope),
             "variable_assignment" => {
                 self.substitutions(node, scope);
@@ -293,13 +312,13 @@ impl Walker<'_> {
         }
     }
 
-    fn walk_children(&mut self, node: Node<'_>, scope: &mut Scope) {
+    fn walk_children(&mut self, node: Node<'t>, scope: &mut Scope) {
         for child in children(node) {
             self.walk(child.node, scope);
         }
     }
 
-    fn and_or(&mut self, node: Node<'_>, scope: &mut Scope) {
+    fn and_or(&mut self, node: Node<'t>, scope: &mut Scope) {
         let mut on_failure = false;
         for child in children(node) {
             match child.node.kind() {
@@ -315,7 +334,7 @@ impl Walker<'_> {
         }
     }
 
-    fn branches(&mut self, node: Node<'_>, scope: &mut Scope) {
+    fn branches(&mut self, node: Node<'t>, scope: &mut Scope) {
         let mut entry = scope.clone();
         let mut ends = vec![];
         for child in children(node) {
@@ -337,7 +356,7 @@ impl Walker<'_> {
         ends.into_iter().for_each(|end| scope.join(end));
     }
 
-    fn substitutions(&mut self, node: Node<'_>, scope: &Scope) {
+    fn substitutions(&mut self, node: Node<'t>, scope: &Scope) {
         for child in children(node) {
             if is_substitution(child.node) {
                 self.walk(child.node, &mut scope.clone());
@@ -347,7 +366,7 @@ impl Walker<'_> {
         }
     }
 
-    fn assignment(&self, node: Node<'_>, scope: &Scope) -> (String, String) {
+    fn assignment(&self, node: Node<'t>, scope: &Scope) -> (String, String) {
         let name = node
             .child_by_field_name("name")
             .map_or("", |n| self.text(n))
@@ -361,17 +380,11 @@ impl Walker<'_> {
         (name, value)
     }
 
-    fn command(
-        &mut self,
-        node: Node<'_>,
-        more: &[Node<'_>],
-        stdin: Option<String>,
-        scope: &mut Scope,
-    ) {
+    fn command(&mut self, node: Node<'t>, scope: &mut Scope) {
         self.substitutions(node, scope);
         let mut env = scope.vars.clone();
         let mut argv = vec![];
-        let mut stdin = stdin;
+        let mut stdin = None;
         for child in children(node) {
             match (child.node.kind(), child.field) {
                 ("variable_assignment", _) => {
@@ -383,7 +396,18 @@ impl Walker<'_> {
                 _ => {}
             }
         }
-        argv.extend(more.iter().map(|n| self.word(*n, scope)));
+        if let Some(at) = self.tails.iter().position(|t| t.command == node.id()) {
+            let tail = self.tails.remove(at);
+            argv.extend(tail.more.iter().map(|n| self.word(*n, scope)));
+            for redirect in tail.redirects {
+                self.substitutions(redirect, scope);
+                stdin = self.stdin(redirect, scope).or(stdin);
+                self.snapshots.push(Snapshot {
+                    range: redirect.byte_range(),
+                    scope: scope.clone(),
+                });
+            }
+        }
         if self.lang == Lang::Fish {
             while let Some((name, value)) = argv.first().and_then(|a| wrappers::assignment(a)) {
                 env.insert(name, value);
@@ -393,22 +417,22 @@ impl Walker<'_> {
         self.invoke(argv, env, stdin, scope);
     }
 
-    fn herestring(&self, node: Node<'_>, scope: &Scope) -> Option<String> {
+    fn herestring(&self, node: Node<'t>, scope: &Scope) -> Option<String> {
         children(node)
             .iter()
             .find(|c| c.node.is_named())
             .map(|c| self.word(c.node, scope))
     }
 
-    fn redirected(&mut self, node: Node<'_>, scope: &mut Scope) {
+    fn redirected(&mut self, node: Node<'t>, scope: &mut Scope) {
         let mut more = vec![];
-        let mut stdin = None;
+        let mut redirects = vec![];
         let mut then = vec![];
         let mut body = None;
         for child in children(node) {
             match child.node.kind() {
                 "file_redirect" => {
-                    self.substitutions(child.node, scope);
+                    redirects.push(child.node);
                     // The grammar reads words after a redirect's target as more targets.
                     more.extend(
                         children(child.node)
@@ -418,17 +442,11 @@ impl Walker<'_> {
                             .map(|c| c.node),
                     );
                 }
-                "herestring_redirect" => {
-                    self.substitutions(child.node, scope);
-                    stdin = self.herestring(child.node, scope);
-                }
+                "herestring_redirect" => redirects.push(child.node),
                 "heredoc_redirect" => {
                     for part in children(child.node) {
                         match (part.node.kind(), part.field) {
-                            ("heredoc_body", _) => {
-                                self.substitutions(part.node, scope);
-                                stdin = Some(self.expanded(part.node, scope));
-                            }
+                            ("heredoc_body", _) => redirects.push(part.node),
                             ("heredoc_start" | "heredoc_end", _) => {}
                             (_, Some("argument")) => more.push(part.node),
                             _ => then.push(part.node),
@@ -439,17 +457,32 @@ impl Walker<'_> {
                 _ => {}
             }
         }
-        match body {
-            Some(body) if body.kind() == "command" => self.command(body, &more, stdin, scope),
-            Some(body) => self.walk(body, scope),
-            None => {}
+        match body.and_then(last_command) {
+            Some(command) => self.tails.push(Tail {
+                command: command.id(),
+                more,
+                redirects,
+            }),
+            None => {
+                for redirect in redirects {
+                    self.substitutions(redirect, scope);
+                }
+            }
         }
-        for node in then {
+        for node in body.into_iter().chain(then) {
             self.walk(node, scope);
         }
     }
 
-    fn text(&self, node: Node<'_>) -> &str {
+    fn stdin(&self, redirect: Node<'t>, scope: &Scope) -> Option<String> {
+        match redirect.kind() {
+            "heredoc_body" => Some(self.expanded(redirect, scope)),
+            "herestring_redirect" => self.herestring(redirect, scope),
+            _ => None,
+        }
+    }
+
+    fn text(&self, node: Node<'t>) -> &str {
         &self.source[node.byte_range()]
     }
 }

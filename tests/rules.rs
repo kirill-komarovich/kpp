@@ -230,3 +230,75 @@ fn an_endless_program_asks() {
     let config = Config::new("kpp.on('ls', function(c) c:run { 'sleep', '60' } end)");
     config.asks_about("ls", "too long");
 }
+
+fn repo(config: &Config, path: &str) {
+    std::fs::create_dir_all(config.0.path().join(path).join(".git")).unwrap();
+}
+
+#[test]
+fn settings_follow_the_project_a_command_runs_in() {
+    let config = Config::new(
+        r#"local root = os.getenv "KPP_CONFIG"
+kpp.projects {
+  [root .. "/work"] = { name = "work" },
+  [root .. "/work/*-infra"] = { name = "infra" },
+  [root .. "/work/x-infra"] = { name = "x" },
+}
+kpp.on("show", function(call)
+  return "ask", (call.project or "none"):match "[^/]*$" .. " " .. tostring(call.settings.name)
+end)
+kpp.on("other", function(call)
+  local project, settings = kpp.project(call.cwd .. "/work/a")
+  return "ask", project:match "[^/]*$" .. " " .. settings.name
+end)
+kpp.query("(file_redirect) @to", function(m)
+  return "ask", m.project:match "[^/]*$" .. " " .. m.settings.name
+end)"#,
+    );
+    for path in [
+        "work/a",
+        "work/deep/b",
+        "work/x-infra",
+        "work/y-infra",
+        "else",
+    ] {
+        repo(&config, path);
+    }
+    let root = config.0.path();
+    std::fs::create_dir_all(root.join("work/a/src")).unwrap();
+    std::fs::create_dir_all(root.join("work/plain")).unwrap();
+    std::fs::create_dir_all(root.join("work/a/.git/worktrees/w")).unwrap();
+    std::fs::write(root.join("work/a/.git/worktrees/w/commondir"), "../..\n").unwrap();
+    std::fs::create_dir(root.join("w")).unwrap();
+    let link = format!(
+        "gitdir: {}\n",
+        root.join("work/a/.git/worktrees/w").display()
+    );
+    std::fs::write(root.join("w/.git"), link).unwrap();
+
+    for (command, expected) in [
+        ("cd work/a/src && show", "a work"),
+        ("cd work/deep/b && show", "b work"),
+        ("cd work/x-infra && show", "x-infra x"),
+        ("cd work/y-infra && show", "y-infra infra"),
+        ("cd w && show", "a work"),
+        ("cd else && show", "else nil"),
+        ("cd work/plain && show", "none work"),
+        ("cd $x && show", "none nil"),
+        ("other", "a work"),
+        ("cd work/a && echo > f", "a work"),
+    ] {
+        config.asks_about(command, &format!(": {expected} ("));
+    }
+}
+
+#[test]
+fn bad_projects_ask() {
+    let ask = |init: &str, part: &str| Config::new(init).asks_about("ls", part);
+    ask("kpp.projects { ['work'] = {} }", "must start with");
+    ask("kpp.projects { ['~/work'] = true }", "init.lua:2");
+    ask(
+        "kpp.query('(word) @project', print)",
+        "can't be named @project",
+    );
+}

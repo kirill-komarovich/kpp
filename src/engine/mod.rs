@@ -2,19 +2,21 @@ mod api;
 mod args;
 mod pattern;
 mod process;
+mod project;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use mlua::{Function, HookTriggers, Lua, MultiValue, Value, VmState};
+use mlua::{Function, HookTriggers, Lua, MultiValue, Table, Value, VmState};
 
 use crate::shell::{self, Call, Lang, QueryMatch, ShellQuery};
 use crate::verdict::{Decision, Verdict};
 use api::{LuaCall, LuaMatch};
 use args::Programs;
 use pattern::{Match, Pattern, readable};
+use project::Projects;
 
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 const MAX_EXPANSIONS: usize = 8;
@@ -41,6 +43,7 @@ struct State {
     query_rules: RefCell<Vec<Rc<QueryRule>>>,
     queries: RefCell<Rc<Vec<ShellQuery>>>,
     programs: RefCell<Programs>,
+    projects: RefCell<Projects>,
     verdict: RefCell<Verdict>,
     expansions: Cell<usize>,
     deadline: Instant,
@@ -73,6 +76,7 @@ impl Engine {
             query_rules: RefCell::default(),
             queries: RefCell::default(),
             programs: RefCell::default(),
+            projects: RefCell::default(),
             verdict: RefCell::default(),
             expansions: Cell::new(0),
             deadline: Instant::now() + TIME_LIMIT,
@@ -163,7 +167,7 @@ impl State {
             self.check_call(lua, call);
         }
         for found in script.matches {
-            self.check_match(found);
+            self.check_match(lua, found);
         }
         if before && self.verdict.borrow().is_pass() {
             self.check_unparsed(&script.unparsed);
@@ -209,11 +213,17 @@ impl State {
         }
     }
 
-    fn check_match(&self, found: QueryMatch) {
+    fn check_match(self: &Rc<Self>, lua: &Lua, found: QueryMatch) {
         let rule = self.query_rules.borrow()[found.query].clone();
         let label = found.captures.first().map_or("a query", |c| &c.text);
         let label = readable(label).trim().chars().take(80).collect::<String>();
-        let answer = rule.run.call::<MultiValue>(LuaMatch(found));
+        let lua_match = LuaMatch {
+            found,
+            state: self.clone(),
+        };
+        let answer = lua
+            .create_userdata(lua_match)
+            .and_then(|found| rule.run.call::<MultiValue>(found));
         self.answered(&label, true, answer, &rule.origin);
     }
 
@@ -251,6 +261,17 @@ impl State {
             reason.push_str(&format!(". {hint}"));
         }
         self.verdict.borrow_mut().add(decision, reason);
+    }
+
+    fn project(&self, lua: &Lua, dir: Option<&Path>) -> mlua::Result<(Option<String>, Table)> {
+        let dir = dir.and_then(|dir| dir.canonicalize().ok());
+        let root = dir.as_deref().and_then(project::root);
+        let settings = root
+            .as_ref()
+            .or(dir.as_ref())
+            .and_then(|path| self.projects.borrow().settings(path));
+        let settings = settings.map_or_else(|| lua.create_table(), Ok)?;
+        Ok((root.map(|p| p.to_string_lossy().into_owned()), settings))
     }
 
     fn check_unparsed(&self, sources: &[String]) {

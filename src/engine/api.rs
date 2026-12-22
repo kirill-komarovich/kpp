@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use mlua::{
-    Error, FromLua, Function, Lua, Result, Table, UserData, UserDataFields, UserDataMethods, Value,
-    Variadic,
+    Error, FromLua, Function, IntoLua, Lua, Result, Table, UserData, UserDataFields,
+    UserDataMethods, Value, Variadic,
 };
 
 use crate::shell::{self, Call, Lang, QueryMatch, ShellQuery, is_dynamic};
@@ -20,7 +20,10 @@ pub struct LuaCall {
     pub state: Rc<State>,
 }
 
-pub struct LuaMatch(pub QueryMatch);
+pub struct LuaMatch {
+    pub found: QueryMatch,
+    pub state: Rc<State>,
+}
 
 struct LuaNode(shell::Capture);
 
@@ -84,6 +87,29 @@ pub fn install(lua: &Lua, state: &Rc<State>) -> Result<()> {
             };
             program.programs.borrow_mut().add(&pattern(&text)?, spec);
             Ok(())
+        })?,
+    )?;
+    let projects = state.clone();
+    kpp.set(
+        "projects",
+        lua.create_function(move |_, paths: Table| {
+            for pair in paths.pairs::<String, Table>() {
+                let (path, settings) = pair?;
+                let mut projects = projects.projects.borrow_mut();
+                projects.add(&path, settings).map_err(Error::runtime)?;
+            }
+            Ok(())
+        })?,
+    )?;
+    let project = state.clone();
+    kpp.set(
+        "project",
+        lua.create_function(move |lua, dir: Option<String>| {
+            let dir = dir.filter(|dir| !is_dynamic(dir)).map(PathBuf::from);
+            if dir.as_ref().is_some_and(|dir| dir.is_relative()) {
+                return Err(Error::runtime("kpp.project needs an absolute path"));
+            }
+            project.project(lua, dir.as_deref())
         })?,
     )?;
     kpp.set(
@@ -187,6 +213,12 @@ impl UserData for LuaCall {
             let cwd = this.call.cwd.as_ref();
             Ok(cwd.map(|dir| dir.to_string_lossy().into_owned()))
         });
+        fields.add_field_method_get("project", |lua, this| {
+            Ok(this.state.project(lua, this.call.cwd.as_deref())?.0)
+        });
+        fields.add_field_method_get("settings", |lua, this| {
+            Ok(this.state.project(lua, this.call.cwd.as_deref())?.1)
+        });
         fields.add_field_method_get("globals", |lua, this| {
             let options = this.args.globals().map(|option| {
                 let table = lua.create_table()?;
@@ -251,9 +283,18 @@ impl UserData for LuaCall {
 
 impl UserData for LuaMatch {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method("__index", |_, this, name: String| {
-            let found = this.0.captures.iter().find(|c| c.name == name);
-            Ok(found.cloned().map(LuaNode))
+        methods.add_meta_method("__index", |lua, this, name: String| {
+            let cwd: Option<&Path> = this.found.cwd.as_deref();
+            match name.as_str() {
+                "cwd" => cwd.map(|dir| dir.to_string_lossy()).into_lua(lua),
+                "project" => this.state.project(lua, cwd)?.0.into_lua(lua),
+                "settings" => this.state.project(lua, cwd)?.1.into_lua(lua),
+                _ => {
+                    let captures = &this.found.captures;
+                    let found = captures.iter().find(|c| c.name == name);
+                    found.cloned().map(LuaNode).into_lua(lua)
+                }
+            }
         });
     }
 }

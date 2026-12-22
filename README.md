@@ -46,6 +46,8 @@ Return `"ask"` or `"deny"` and an optional detail, or nothing to pass.
 | --- | --- |
 | `program`, `args`, `env` | As the shell would run it |
 | `cwd` | Its folder, `nil` when known only at run time |
+| `project` | Root of the repo it runs in, `nil` outside one |
+| `settings` | What `kpp.projects` has for that project, else an empty table |
 | `words` | The arguments the pattern's words matched |
 | `globals` | Options before the first word, each `{ name, value }` |
 | `call:has("-f", "--force")` | Whether any of these flags follow the words |
@@ -54,7 +56,26 @@ Return `"ask"` or `"deny"` and an optional detail, or nothing to pass.
 | `call:run { "git", … }` | Runs in the call's folder; returns stdout (`nil` if it failed) and the exit code |
 | `call:expand(source, { args, cwd, env, shell })` | Runs all rules on another script, for aliases |
 
-`kpp.run(argv, { cwd = … })` runs a program anywhere. `kpp.unknown(word)` tells whether part of a word is known only at run time.
+`kpp.run(argv, { cwd = … })` runs a program anywhere. `kpp.project(dir)` returns the project and settings of a folder. `kpp.unknown(word)` tells whether part of a word is known only at run time.
+
+### Projects
+
+Settings per project, under any names your rules use:
+
+```lua
+kpp.projects {
+  ["~/work"] = { commit = true },
+  ["~/work/*-infra"] = { commit = false },
+}
+
+kpp.on("git commit", function(call)
+  if not call.settings.commit then return "ask" end
+end)
+```
+
+A path covers everything below it, and `*` matches within one folder name. The longest match wins whole: tables aren't merged. The project is the repo a command runs in, after any `cd`; a worktree counts as its main repo.
+
+To keep paths out of a shared config, put the table in a file of its own, say `lua/private.lua`, and `require` it.
 
 ### Options that take a value
 
@@ -75,7 +96,7 @@ kpp.query("(file_redirect destination: (_) @to)", function(m)
 end)
 ```
 
-`value()` is unquoted with variables filled in, `text()` is the source, `kind()` the node's type. Where the grammars differ, pass one query per shell: `{ bash = …, zsh = …, fish = … }`.
+`value()` is unquoted with variables filled in, `text()` is the source, `kind()` the node's type. `m.cwd`, `m.project` and `m.settings` are as on a call. Where the grammars differ, pass one query per shell: `{ bash = …, zsh = …, fish = … }`.
 
 ## Try it
 
