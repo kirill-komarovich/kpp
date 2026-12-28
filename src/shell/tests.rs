@@ -311,3 +311,56 @@ fn process_ids_and_continued_lines_are_read() {
         }
     }
 }
+
+#[test]
+fn quoted_operators_compare() {
+    check(
+        POSIX,
+        "[ \"$a\" \\> b ] && git b; [ a '<' b ]; git b '>' c",
+        &["/repo: git|b", "/repo: git|b|>|c"],
+    );
+    check(POSIX, "[ a = b ]; git b \\> c", &["/repo: git|b|>|c"]);
+}
+
+#[test]
+fn a_substitution_glued_to_a_word_is_read() {
+    for (source, expected) in [
+        ("h x-$(c | git b) g", "/repo: h|x-?|g"),
+        ("h é$(c | git b)", "/repo: h|é?"),
+        ("h -$(c || git b 'a)')", "/repo: h|-?"),
+        (
+            "h x-$(sed 's/^0-\\(.*\\)$/\\1/' | git b) g",
+            "/repo: h|x-?|g",
+        ),
+        ("h x/$(c | (git b))-y.$(d | e)", "/repo: h|x/?-y.?"),
+        ("h $x$(c | git b)", "/repo: h|??"),
+        ("h x$y$(c | git b)", "/repo: h|x??"),
+        ("h x-$!$(c | git b)", "/repo: h|x-??"),
+        ("h \"x-$(c | git b)\"", "/repo: h|x-?"),
+        ("x-$(c | git b) y", "/repo: x-?|y"),
+        ("a=b-$(c | git b); h $a", "/repo: h|b-?"),
+        ("[ x-$(c | git b) = y ]; h", "/repo: h"),
+        ("h $((n-$(c | git b)))", "/repo: h|?"),
+        ("h $((1 + n-$(c | git b)))", "/repo: h|?"),
+        ("h ${a[x-$(c | git b)]}", "/repo: h|?"),
+        ("r() { h=x-$(git b | c ' -').y; h \"$@\"; }", "?: h|?"),
+        ("h {a-$(c | git b),b}", "/repo: h|{a-?,b}"),
+        ("h [a-z]-$(c | git b)", "/repo: h|[a-z]-?"),
+        ("[ x-$(git b) = y ] && h", "/repo: h"),
+        ("[[ y == x-$(c | git b) ]]; h", "/repo: h"),
+        ("for i in x-$(c | git b); do h; done", "/repo: h"),
+        ("h x > a-$(c | git b)", "/repo: h|x"),
+    ] {
+        for lang in POSIX {
+            let unparsed = parse(source, *lang, None, &[]).unparsed;
+            assert!(unparsed.is_empty(), "{lang:?}: {source}");
+            let found = calls(source, *lang);
+            for call in [expected, ": git|b"] {
+                assert!(
+                    found.iter().any(|found| found.contains(call)),
+                    "{lang:?}: {source}: {found:?}"
+                );
+            }
+        }
+    }
+}

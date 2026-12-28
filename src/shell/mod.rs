@@ -1,3 +1,4 @@
+mod comparison;
 mod edit;
 mod heredoc;
 mod query;
@@ -233,11 +234,14 @@ fn run(source: &str, lang: Lang, scope: &mut Scope, script: &mut Script, nesting
         .set_language(&lang.grammar())
         .expect("grammar matches the tree-sitter version");
     let (source, tree) = heredoc::parse(&source, |source| {
-        let tree = match lang {
-            Lang::Zsh => parser.parse(zsh::respell(source), None),
-            _ => parser.parse(source, None),
+        let mut tree_of = |source: &[u8]| {
+            let tree = parser.parse(source, None);
+            tree.expect("parser has a language")
         };
-        tree.expect("parser has a language")
+        match lang {
+            Lang::Zsh => tree_of(&zsh::respell(source)),
+            _ => tree_of(source),
+        }
     });
     let mut walker = Walker {
         source: source.into(),
